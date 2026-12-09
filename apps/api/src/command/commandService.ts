@@ -16,9 +16,17 @@ import {
 } from "../db/schema.ts";
 import { canonicalCommandId, newCommandId } from "./commandIds.ts";
 import { commandFingerprint } from "./fingerprint.ts";
-import { mapVerdict, timeoutResponse, type AgentVerdict, type TerminalState } from "./verdictMapper.ts";
+import {
+  mapVerdict,
+  timeoutResponse,
+  UnrecognizedVerdictError,
+  type AgentVerdict,
+  type TerminalState,
+} from "./verdictMapper.ts";
 import { AgentTransportFailure, type AgentControlClient } from "../agent/agentControlClient.ts";
-import { errorEnvelope, internalError } from "../lib/errors.ts";
+import { ApiError, errorEnvelope, internalError } from "../lib/errors.ts";
+
+export { UnrecognizedVerdictError } from "./verdictMapper.ts";
 
 export type CommandKind = "start_session" | "stop_session" | "release_session";
 
@@ -87,13 +95,16 @@ function operationBody(row: CommandRow): Record<string, unknown> {
   return body;
 }
 
-const conflictEnvelope = {
-  error: {
-    code: "RESOURCE_CONFLICT",
-    message: "command_id already used with a different payload or principal",
-    retryable: false,
-  },
-};
+// 2026-12-10 复核：必须是契约 ErrorEnvelope（含 request_id）——缺字段会被
+// SDK/Web 误分类为 INTERNAL_ERROR，丢失 RESOURCE_CONFLICT/retryable 语义。
+const conflictEnvelope = errorEnvelope(
+  new ApiError(
+    "RESOURCE_CONFLICT",
+    409,
+    "command_id already used with a different payload or principal",
+    false,
+  ),
+);
 
 export class CommandService implements CommandPlane {
   private readonly db: Db;
@@ -144,15 +155,21 @@ export class CommandService implements CommandPlane {
       });
       const verdict = this.asVerdict(raw);
       const mapping = mapVerdict(verdict);
-      const body = operationBody({
-        ...(inserted[0] as CommandRow),
-        state: mapping.state,
-        classification: verdict.classification ?? null,
-        detail: verdict.detail ?? null,
-        verdict: raw as object,
-        terminalAt: new Date(this.now()),
-      });
-      await this.finalize(commandId, {
+      // 2026-12-10 复核：conflict → HTTP 409 的响应契约是 ErrorEnvelope
+      // （route schema 409=errorEnvelopeSchema；SDK 只解析 envelope）。
+      // Operation 体只用于 200 命令旅程，绝不能塞进 409。
+      const body =
+        mapping.state === "conflict"
+          ? conflictEnvelope
+          : operationBody({
+              ...(inserted[0] as CommandRow),
+              state: mapping.state,
+              classification: verdict.classification ?? null,
+              detail: verdict.detail ?? null,
+              verdict: raw as object,
+              terminalAt: new Date(this.now()),
+            });
+      const applied = await this.finalize(commandId, {
         state: mapping.state,
         classification: verdict.classification ?? null,
         detail: verdict.detail ?? null,
@@ -163,12 +180,16 @@ export class CommandService implements CommandPlane {
         role: input.role,
         action: input.action,
       });
+      if (!applied) {
+        // 并发租约回收已先写入终态：返回持久化事实，绝不返回未落库的 body。
+        return this.currentOperation(commandId);
+      }
       return { status: mapping.responseStatus, body };
     } catch (err) {
       if (err instanceof AgentTransportFailure) {
         // F1/F2：依赖失败 → timeout(retryable) 终态；503 响应被持久化供重放。
         const tr = timeoutResponse();
-        await this.finalize(commandId, {
+        const applied = await this.finalize(commandId, {
           state: tr.state,
           classification: "retryable",
           detail: "agent dispatch transport failure",
@@ -179,12 +200,13 @@ export class CommandService implements CommandPlane {
           role: input.role,
           action: input.action,
         });
+        if (!applied) return this.currentOperation(commandId);
         return { status: tr.responseStatus, body: tr.body };
       }
       if (err instanceof UnrecognizedVerdictError) {
         // agent 返回不可辨识裁决 = 内部契约违例 → failed(unknown) + 500 语义。
         const body = errorEnvelope(internalError("media agent returned an unrecognized verdict"));
-        await this.finalize(commandId, {
+        const applied = await this.finalize(commandId, {
           state: "failed",
           classification: "unknown",
           detail: err.message.slice(0, 500),
@@ -195,6 +217,7 @@ export class CommandService implements CommandPlane {
           role: input.role,
           action: input.action,
         });
+        if (!applied) return this.currentOperation(commandId);
         return { status: 500, body };
       }
       throw err;
@@ -260,8 +283,8 @@ export class CommandService implements CommandPlane {
       role: string;
       action: string;
     },
-  ): Promise<void> {
-    await this.db.transaction(async (tx) => {
+  ): Promise<boolean> {
+    return await this.db.transaction(async (tx) => {
       const updated = await tx
         .update(commands)
         .set({
@@ -276,21 +299,33 @@ export class CommandService implements CommandPlane {
         })
         .where(and(eq(commands.commandId, commandId), eq(commands.state, "pending")))
         .returning({ commandId: commands.commandId });
-      if (updated.length > 0) {
-        await tx
-          .insert(auditEntries)
-          .values({
-            commandId,
-            principal: terminal.principal,
-            role: terminal.role,
-            action: terminal.action,
-            decision: "allowed",
-            state: terminal.state,
-            classification: terminal.classification,
-          })
-          .onConflictDoNothing({ target: auditEntries.commandId });
+      if (updated.length === 0) {
+        // 并发终态已落地（如租约回收先到）：不得假成功，调用方重读持久事实。
+        return false;
       }
+      await tx
+        .insert(auditEntries)
+        .values({
+          commandId,
+          principal: terminal.principal,
+          role: terminal.role,
+          action: terminal.action,
+          decision: "allowed",
+          state: terminal.state,
+          classification: terminal.classification,
+        })
+        .onConflictDoNothing({ target: auditEntries.commandId });
+      return true;
     });
+  }
+
+  /** 读取持久化命令事实（finalize 未获准写入时使用，绝不返回未落库的响应）。 */
+  private async currentOperation(commandId: string): Promise<ServiceResponse> {
+    const [row] = await this.db.select().from(commands).where(eq(commands.commandId, commandId));
+    if (row === undefined) {
+      throw internalError("command record disappeared after finalize conflict");
+    }
+    return { status: row.responseStatus ?? 500, body: row.responseBody ?? operationBody(row) };
   }
 
   /** F6 租约回收：超龄 pending → timeout(retryable)；绝不猜成功。 */
@@ -337,15 +372,6 @@ export class CommandService implements CommandPlane {
       }
     }
     return { status: 200, body: operationBody(row) };
-  }
-}
-
-export class UnrecognizedVerdictError extends Error {
-  readonly raw: unknown;
-  constructor(raw: unknown) {
-    super("agent dispatch result is not a recognizable verdict envelope");
-    this.name = "UnrecognizedVerdictError";
-    this.raw = raw;
   }
 }
 

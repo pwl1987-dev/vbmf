@@ -90,6 +90,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   const relayCallerAbort = (): void => controller.abort();
   init.signal?.addEventListener("abort", relayCallerAbort, { once: true });
   let response: Response;
+  let text: string;
   try {
     response = await fetchImpl(path, {
       method: init.method ?? "GET",
@@ -97,6 +98,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       signal: controller.signal,
     });
+    // 2026-12-10 复核：body 读取必须仍在超时/取消覆盖内——原实现拿到响应头
+    // 就 clearTimeout，服务端 send headers 后卡 body 会永久 pending。
+    text = await response.text();
   } catch (err) {
     // 网络层失败（Fastify 不可达、CORS、abort/超时）→ 统一视为 DEPENDENCY_UNAVAILABLE。
     const message = err instanceof Error ? err.message : String(err);
@@ -120,7 +124,6 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     noteRateLimited(Number.isFinite(sec) && sec > 0 ? sec * 1000 : null);
   }
 
-  const text = await response.text();
   let parsed: unknown;
   try {
     parsed = text.length === 0 ? null : JSON.parse(text);
