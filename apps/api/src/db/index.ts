@@ -10,7 +10,16 @@ import * as schema from "./schema.ts";
 export type Db = NodePgDatabase<typeof schema>;
 
 export function createDb(databaseUrl: string): { db: Db; pool: pg.Pool } {
-  const pool = new pg.Pool({ connectionString: databaseUrl, max: 10 });
+  // 2026-12-09 复核：补齐连接/语句超时——原配置无超时，伪 key 洪泛可打满 10 条连接
+  // 且 401 路径挂起。连接获取与单语句都设上限，避免无限排队/慢查询占死。
+  const pool = new pg.Pool({
+    connectionString: databaseUrl,
+    max: 10,
+    connectionTimeoutMillis: 5_000,
+    idleTimeoutMillis: 30_000,
+    statement_timeout: 10_000,
+    query_timeout: 10_000,
+  });
   return { db: drizzle(pool, { schema }), pool };
 }
 
