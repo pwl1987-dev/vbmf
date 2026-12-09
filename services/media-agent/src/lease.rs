@@ -251,11 +251,16 @@ impl LeaseManager for InMemoryLeaseManager {
             });
         }
         let mut guard = self.runtime_leases.lock().unwrap();
-        if guard.remove(&lease.key).is_some() {
-            Ok(())
-        } else {
-            Err(LeaseError::NotFoundKey(lease.key))
+        // 同 release：typed key 释放同样校验 owner（Network 租约复用同一存储）。
+        let owner_matches = match guard.get(&lease.key) {
+            Some(existing) => existing.owner == lease.owner,
+            None => return Err(LeaseError::NotFoundKey(lease.key)),
+        };
+        if !owner_matches {
+            return Err(LeaseError::AlreadyLeasedKey(lease.key));
         }
+        guard.remove(&lease.key);
+        Ok(())
     }
 
     fn renew_key(
@@ -308,12 +313,21 @@ impl LeaseManager for InMemoryLeaseManager {
 
     fn release(&self, lease: &DeviceLease) -> Result<(), LeaseError> {
         let mut guard = self.leases.lock().unwrap();
-        if guard.remove(&lease.device_id).is_some() {
-            Ok(())
-        } else {
-            // NotFound 也视作成功释放(幂等), 但按接口约定返回错误以暴露误调用。
-            Err(LeaseError::NotFound(lease.device_id))
+        // P0 双采修复（2026-12-09 复核）：只允许持有者释放自己的租约。
+        // 场景：A 的租约过期被 health() 清扫 → B 重新 acquire 同设备 → A 的
+        // stop 用旧快照 release。若按 device_id 无脑删除，会把 B 的租约删掉，
+        // 之后任何一方都能再 acquire 同一块 DeckLink → 双采。
+        // 对照 resource.rs:342-343 释放有 holder 校验，此处补齐同等 owner 校验。
+        let owner_matches = match guard.get(&lease.device_id) {
+            Some(existing) => existing.owner == lease.owner,
+            None => return Err(LeaseError::NotFound(lease.device_id)),
+        };
+        if !owner_matches {
+            // 设备现由他人持有：拒绝误删（复用 AlreadyLeased 语义）。
+            return Err(LeaseError::AlreadyLeased(lease.device_id));
         }
+        guard.remove(&lease.device_id);
+        Ok(())
     }
 
     fn renew(
@@ -394,6 +408,50 @@ mod tests {
         lm.release(&l).unwrap();
         assert!(!lm.is_valid(&id));
         assert!(matches!(lm.release(&l), Err(LeaseError::NotFound(_))));
+    }
+
+    #[test]
+    fn stale_release_must_not_remove_new_owners_lease() {
+        // P0 双采回归（2026-12-09 复核）：A 释放/租约被清扫后 B 接手同设备，
+        // A 用旧快照 release 绝不能删掉 B 的租约（否则第三方/A 重启可再 acquire → 双采）。
+        let lm = InMemoryLeaseManager::new();
+        let id = Uuid::nil();
+        let lease_a = lm
+            .acquire(&id, "session-a", std::time::Duration::from_secs(30))
+            .unwrap();
+        lm.release(&lease_a).unwrap();
+        let lease_b = lm
+            .acquire(&id, "session-b", std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(matches!(
+            lm.release(&lease_a),
+            Err(LeaseError::AlreadyLeased(x)) if x == id
+        ));
+        let active = lm.list_active();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].owner, "session-b");
+        lm.release(&lease_b).unwrap();
+        assert!(!lm.is_valid(&id));
+    }
+
+    #[test]
+    fn stale_release_key_must_not_remove_new_owners_network_lease() {
+        let lm = InMemoryLeaseManager::new();
+        let key = LeaseKey::Network(crate::source::NetworkSourceId(Uuid::new_v4()));
+        let lease_a = lm
+            .acquire_key(&key, "session-a", std::time::Duration::from_secs(30))
+            .unwrap();
+        lm.release_key(&lease_a).unwrap();
+        let lease_b = lm
+            .acquire_key(&key, "session-b", std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(matches!(
+            lm.release_key(&lease_a),
+            Err(LeaseError::AlreadyLeasedKey(k)) if k == key
+        ));
+        assert!(lm.is_key_active(&key));
+        lm.release_key(&lease_b).unwrap();
+        assert!(!lm.is_key_active(&key));
     }
 
     #[test]
