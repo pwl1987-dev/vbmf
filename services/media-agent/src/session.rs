@@ -1045,8 +1045,6 @@ impl SessionManager {
     /// (a) per-claim Reservation TTL 到期 → Registry Expire + Session crash-cleanup；
     /// (b) lease 续期 (剩余 < renew_window → renew); (c) 过期租约清扫 (leases.health())。
     pub fn tick(&self) {
-        // (c) 过期租约清扫 (内部 retain)。
-        let _ = self.leases.health();
         let now = Self::now_ms();
 
         // (a) Resource Registry 是 Reservation TTL truth owner。先全局扫描各 claim 自己的
@@ -1152,8 +1150,8 @@ impl SessionManager {
                                     .checked_add_unsigned(l.ttl.as_millis() as u64)
                                     .unwrap_or(i64::MAX)
                                     - Self::now_ms() as i64;
-                                ((remaining as u64)
-                                    < self.tuning.lease_renew_window.as_millis() as u64)
+                                (remaining
+                                    < self.tuning.lease_renew_window.as_millis() as i64)
                                     .then(|| (l.device_id, l.owner.clone()))
                             })
                             .collect()
@@ -1198,8 +1196,8 @@ impl SessionManager {
                                     .checked_add_unsigned(lease.ttl.as_millis() as u64)
                                     .unwrap_or(i64::MAX)
                                     - Self::now_ms() as i64;
-                                ((remaining as u64)
-                                    < self.tuning.lease_renew_window.as_millis() as u64)
+                                (remaining
+                                    < self.tuning.lease_renew_window.as_millis() as i64)
                                     .then(|| (lease.key, lease.owner.clone()))
                             })
                             .collect()
@@ -1225,6 +1223,10 @@ impl SessionManager {
                 }
             }
         }
+        // (c) 过期租约清扫：放在续期之后。续期先复活活跃会话（Leased/Binding/
+        // Running）的租约，再清扫无人认领的过期租约——避免「先扫地→续期找不到」
+        // → 活跃会话丢租约 → 他人 acquire 同设备 → 双采（P0-2 / 2026-12-09 复核）。
+        let _ = self.leases.health();
     }
 
     // ── 内部工具 ────────────────────────────────────────────────────────────────
