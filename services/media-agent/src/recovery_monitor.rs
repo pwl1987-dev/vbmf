@@ -331,7 +331,12 @@ fn run(
                 match backend.recover(&handle) {
                     Ok(()) => {
                         recoveries.fetch_add(1, Ordering::SeqCst);
-                        let _ = supervisor.lock().unwrap().report_recovered(&device_id);
+                        // 2026-12-09 复核：spawn 成功不清预算（否则 flap 每秒重启永不 Escalate）。
+                        // 与 supervisor 文档契约一致：只有 signal-verified / operator stop 才清零。
+                        let _ = supervisor
+                            .lock()
+                            .unwrap()
+                            .report_restart_completed(&device_id);
                     }
                     Err(error) => {
                         tracing::error!(
