@@ -189,8 +189,15 @@ pub fn spawn_ingest_watchdog(
                         std::thread::sleep(backoff);
                         match ctrl.recover(&handle) {
                             Ok(()) => {
-                                sup.lock().unwrap().report_recovered(&device_uuid).ok();
-                                tracing::warn!(handle = %handle.0, "MEDIA-RT-01 watchdog: recover 成功 (Supervisor→PipelineController.recover 闭环)");
+                                // 2026-12-09 复核（重启风暴修复）：recover 成功只回到 Running，
+                                // 绝不清预算——否则 flap 管线「spawn 成功→attempts=0→backoff 1s」
+                                // 每秒重启永不 Escalate。预算只在 signal-verified(pass) 或
+                                // operator stop/close 时清零（与 report_restart_completed 契约一致）。
+                                sup.lock()
+                                    .unwrap()
+                                    .report_restart_completed(&device_uuid)
+                                    .ok();
+                                tracing::warn!(handle = %handle.0, "MEDIA-RT-01 watchdog: recover 成功 (spawn 完成, 待 signal-verified 再清预算)");
                             }
                             Err(e) => tracing::error!(error = %e, "recover 失败"),
                         }
@@ -203,6 +210,15 @@ pub fn spawn_ingest_watchdog(
                     Err(e) => tracing::error!(error = %e, "supervisor report_failure 失败"),
                 }
             } else if pass {
+                // 2026-12-09 复核：signal-verified 健康即清预算（仅在确有失败记账时重置，
+                // 避免每 tick 刷 HealthChanged）。与「recover 不清预算」配对：
+                // 失败累加 → 真健康才复位 → flap 管线终会 Escalate。
+                {
+                    let mut s = sup.lock().unwrap();
+                    if s.attempts(&device_uuid).is_some_and(|a| a > 0) {
+                        s.report_recovered(&device_uuid).ok();
+                    }
+                }
                 // P0-7D: Capturing 由 reducer 从 SignalVerified/SessionStateChanged{Running}
                 // 派生 (原命令式直写删除); 本分支仅保留证据日志。
                 tracing::info!(
@@ -914,10 +930,15 @@ pub fn spawn_execution_group_watchdog(
                         {
                             match ctrl.recover(handle) {
                                 Ok(()) => {
-                                    sup.lock().unwrap().report_recovered(&device_id).ok();
+                                    // 2026-12-09 复核：同单管线——spawn 成功不清预算，
+                                    // 防 flap 每秒重启永不 Escalate（组 watchdog 一致修）。
+                                    sup.lock()
+                                        .unwrap()
+                                        .report_restart_completed(&device_id)
+                                        .ok();
                                     tracing::warn!(
                                         handle = handle.0,
-                                        "A2-8-01 group watchdog: 输入 recover 成功 (Supervisor→recover 闭环)"
+                                        "A2-8-01 group watchdog: 输入 recover 成功 (spawn 完成, 待 signal-verified 再清预算)"
                                     );
                                 }
                                 Err(e) => tracing::error!(error = %e, "recover 失败"),
