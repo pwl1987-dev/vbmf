@@ -62,11 +62,16 @@ describe("rate limit cooldown", () => {
     const { rateLimitCooldownMs } = await import("../src/api/rateLimit.ts");
     const fetchImpl = (async () => resp429("5")) as typeof fetch;
     await apiFetch("/api/v1/runtime", { fetchImpl });
-    expect(rateLimitCooldownMs()).toBe(5000);
-    vi.setSystemTime(new Date("2026-11-27T00:00:04Z"));
-    expect(rateLimitCooldownMs()).toBe(1000);
-    vi.setSystemTime(new Date("2026-11-27T00:00:06Z"));
-    expect(rateLimitCooldownMs()).toBe(0);
+    // 确定性断言（修预存 flaky）：cooldownUntil = noteRateLimited 时的 Date.now()+5s，
+    // 而 beforeEach 的 shouldAdvanceTime 会让墙钟在 await 期间漂移几毫秒。旧写法
+    // setSystemTime(00:00:04)+toBe(1000) 会偶发 1020（CI 实测）。这里用 rateLimitCooldownMs
+    // 的显式 now 参数、相对一次性采样的 start 精确推导，彻底去掉对墙钟绝对值的依赖。
+    const start = Date.now();
+    const remaining0 = rateLimitCooldownMs(start);
+    expect(remaining0).toBeGreaterThan(4500);
+    expect(remaining0).toBeLessThanOrEqual(5000);
+    expect(rateLimitCooldownMs(start + 4000)).toBe(remaining0 - 4000);
+    expect(rateLimitCooldownMs(start + 6000)).toBe(0);
   });
 
   it("poll guard skips while cooling down", async () => {
