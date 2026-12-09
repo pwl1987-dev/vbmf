@@ -1150,8 +1150,7 @@ impl SessionManager {
                                     .checked_add_unsigned(l.ttl.as_millis() as u64)
                                     .unwrap_or(i64::MAX)
                                     - Self::now_ms() as i64;
-                                (remaining
-                                    < self.tuning.lease_renew_window.as_millis() as i64)
+                                (remaining < self.tuning.lease_renew_window.as_millis() as i64)
                                     .then(|| (l.device_id, l.owner.clone()))
                             })
                             .collect()
@@ -1196,8 +1195,7 @@ impl SessionManager {
                                     .checked_add_unsigned(lease.ttl.as_millis() as u64)
                                     .unwrap_or(i64::MAX)
                                     - Self::now_ms() as i64;
-                                (remaining
-                                    < self.tuning.lease_renew_window.as_millis() as i64)
+                                (remaining < self.tuning.lease_renew_window.as_millis() as i64)
                                     .then(|| (lease.key, lease.owner.clone()))
                             })
                             .collect()
