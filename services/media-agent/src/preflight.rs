@@ -170,6 +170,32 @@ pub fn run(inputs: &PreflightInputs<'_>) -> PreflightReport {
         }
     }
 
+    // 1a. Decklink inner/outer device_id 一致性（2026-12-09 复核）：pipeline.source
+    //     .decklink.device_id 必须等于外层 devices[].device_id——否则租约/绑定按外层、
+    //     物化按内层，形成「租 A 采 B」的排他性漏洞（B 可被他人持有或未注册）。
+    {
+        let mismatched: Vec<&str> = inputs
+            .intent
+            .devices
+            .iter()
+            .filter_map(|d| match &d.pipeline.source {
+                crate::graph_intent::SourceIntent::Decklink { device_id, .. }
+                    if device_id != &d.device_id =>
+                {
+                    Some(d.device_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if !mismatched.is_empty() {
+            report.push(
+                PreflightStage::Graph,
+                StageLevel::Fail,
+                format!("decklink source.device_id 与外层 device_id 不一致: {mismatched:?}"),
+            );
+        }
+    }
+
     // 2. PortAvailability — **D4 (p07c-runtime-state): 端口级精确化**（镜像 materialize
     //    冻结语义 pipeline.rs:485-523）: port_id 显式 ⇒ 精确端口必须存在且方向为
     //    Input/Bidirectional; port_id 缺省 ⇒ 设备须有 ≥1 Input 方向端口（不再接受
@@ -646,6 +672,45 @@ mod tests {
             .stages
             .iter()
             .any(|s| s.stage == PreflightStage::Graph && s.level == StageLevel::Fail));
+    }
+
+    #[test]
+    fn preflight_fails_on_decklink_inner_outer_device_id_mismatch() {
+        // 2026-12-09 复核：外层 devices[].device_id 与 pipeline.source.decklink.device_id
+        // 不一致必须 Graph FAIL——否则租约/绑定按外层、物化按内层 →「租 A 采 B」排他性漏洞。
+        // 两台设备都注册，隔离出「仅 inner/outer 不一致」这一个失败面。
+        let outer = Uuid::new_v4();
+        let inner = Uuid::new_v4();
+        let devices = vec![device(outer), device(inner)];
+        let mut it = intent(&outer);
+        it.devices[0].pipeline.source =
+            crate::graph_intent::SourceIntent::decklink(inner.to_string(), None);
+        let resources = ResourceRegistry::new();
+        let leases = InMemoryLeaseManager::new();
+        let bindings = HashMap::new();
+        let caps: Vec<CapabilityReport> = Vec::new();
+        let claims: Vec<AcquisitionRequest> = Vec::new();
+        let inputs = PreflightInputs {
+            intent: &it,
+            devices: &devices,
+            resources: &resources,
+            claims: &claims,
+            leases: &leases,
+            authorizations: &bindings,
+            network_binding: None,
+            require_authorization: false,
+            capabilities: &caps,
+            registry: None,
+        };
+        let r = run(&inputs);
+        assert_eq!(r.verdict, Verdict::Fail, "inner/outer 不一致必须 Fail");
+        assert!(
+            r.stages.iter().any(|s| s.stage == PreflightStage::Graph
+                && s.level == StageLevel::Fail
+                && s.detail.contains("不一致")),
+            "必须命中 inner/outer 一致性 Graph Fail: {:?}",
+            r.stages
+        );
     }
 
     #[test]
