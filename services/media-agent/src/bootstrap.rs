@@ -52,8 +52,14 @@ pub fn build() -> BootstrapContext {
     let config = Config::from_env();
 
     // P1-2 (用户 §二十二): RPC 绑定安全校验 — Rust 不负责 Auth, RPC 须 localhost/UDS.
-    for w in config.rpc_bind_security_warnings() {
-        tracing::warn!(warning = %w, "rpc_bind 安全");
+    // 2026-12-09 复核（落实 config.rs:21-24 既定「fail-closed 升级」意图）：从「仅告警」
+    // 改为拒启——无认证的 internal control 面绝不允许以 0.0.0.0/:: 暴露。
+    let rpc_warnings = config.rpc_bind_security_warnings();
+    if !rpc_warnings.is_empty() {
+        for w in &rpc_warnings {
+            eprintln!("rpc_bind 不安全 (fail-closed): {w}");
+        }
+        std::process::exit(2);
     }
 
     // Gate 2.2: adapter 选择收口 (P0-4; mock > simulation > bmd-provider > default).
