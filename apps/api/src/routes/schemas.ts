@@ -189,7 +189,10 @@ export const graphRuntimeIntentSchema = {
   additionalProperties: false,
   required: ["version", "devices"],
   properties: {
-    version: { type: "string", minLength: 1 },
+    // GraphRuntimeIntent.version：agent 侧零校验（graph_intent.rs `version: String`
+    // 直接 serde 反序列化），控制面 schema 是唯一闸门 ⇒ 钉死唯一受支持版本，
+    // 让 "9.9" 之类的错用法在第一步 400，而不是静默透传到下游。
+    version: { type: "string", enum: ["1.0"] },
     devices: {
       type: "array",
       minItems: 1,
@@ -199,7 +202,9 @@ export const graphRuntimeIntentSchema = {
         required: ["device_id", "role", "pipeline"],
         properties: {
           device_id: { type: "string", pattern: uuidPattern },
-          role: { type: "string", minLength: 1 },
+          // DeviceIntent.role：全仓唯一合法值 CAPTURE（media-agent 15 处皆此，
+          // 无 PLAYOUT/OUTPUT 等其他 role）⇒ 枚举收口，杜绝自由字符串静默通过。
+          role: { type: "string", enum: ["CAPTURE"] },
           pipeline: {
             type: "object",
             additionalProperties: false,

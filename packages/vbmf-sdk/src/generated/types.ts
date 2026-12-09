@@ -96,14 +96,14 @@ export interface CommandOperationBody {
 }
 
 export interface GraphRuntimeIntent {
-  version: string;
+  version: "1.0";
   /**
    * @minItems 1
    */
   devices: [
     {
       device_id: string;
-      role: string;
+      role: "CAPTURE";
       pipeline: {
         source:
           | {
@@ -131,7 +131,7 @@ export interface GraphRuntimeIntent {
     },
     ...{
       device_id: string;
-      role: string;
+      role: "CAPTURE";
       pipeline: {
         source:
           | {
@@ -162,14 +162,14 @@ export interface GraphRuntimeIntent {
 
 export interface StartSessionBody {
   intent: {
-    version: string;
+    version: "1.0";
     /**
      * @minItems 1
      */
     devices: [
       {
         device_id: string;
-        role: string;
+        role: "CAPTURE";
         pipeline: {
           source:
             | {
@@ -197,7 +197,7 @@ export interface StartSessionBody {
       },
       ...{
         device_id: string;
-        role: string;
+        role: "CAPTURE";
         pipeline: {
           source:
             | {

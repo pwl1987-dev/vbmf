@@ -31,7 +31,13 @@ export interface RequestOptions {
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** 覆盖默认请求超时（ms）；不传用 DEFAULT_REQUEST_TIMEOUT_MS。 */
+  timeoutMs?: number;
 }
+
+/** 默认请求超时（ms）：生产端不再有永久挂起的 fetch。后端 command.dispatch
+ *  上限 10s，此处取 30s 兜底网络/排队抖动。 */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 function isErrorEnvelope(value: unknown): value is ErrorEnvelope {
   if (typeof value !== "object" || value === null) return false;
@@ -76,16 +82,27 @@ export class VbmfTransport {
       headers["content-type"] = "application/json";
     }
 
+    // 默认超时 + 调用方 signal 取先触发者：生产 fetch 不再永久挂起。
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    );
+    const relayCallerAbort = (): void => controller.abort();
+    opts.signal?.addEventListener("abort", relayCallerAbort, { once: true });
     let response: Response;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method: opts.method ?? "GET",
         headers,
         ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-        ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+        signal: controller.signal,
       });
     } catch (err) {
       throw networkFailureError(err);
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", relayCallerAbort);
     }
 
     const text = await response.text();

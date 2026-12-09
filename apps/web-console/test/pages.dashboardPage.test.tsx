@@ -56,9 +56,16 @@ vi.mock("hls.js", () => ({
     loaded: string | null = null;
     media: unknown = null;
     destroyed = false;
+    handlers: Record<string, Array<(event: string, data: unknown) => void>> = {};
     constructor(_cfg: unknown) { h.instances.push(this as unknown as Record<string, unknown>); }
     loadSource(url: string): void { this.loaded = url; }
     attachMedia(el: unknown): void { this.media = el; }
+    on(event: string, cb: (event: string, data: unknown) => void): void {
+      (this.handlers[event] ??= []).push(cb);
+    }
+    emit(event: string, data: unknown): void {
+      for (const cb of this.handlers[event] ?? []) cb(event, data);
+    }
     destroy(): void { this.destroyed = true; }
   },
 }));
