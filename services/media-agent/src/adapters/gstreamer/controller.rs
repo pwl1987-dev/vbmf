@@ -302,9 +302,16 @@ impl PipelineController for GStreamerPipelineController {
             let (bus_tx, bus_rx) = sync_channel::<PipelineBusEvent>(256);
             let (pipeline, thread, stop_flag, fatal_fallback) =
                 self.build_pipeline(&plan, *handle, bus_tx)?;
-            pipeline
-                .set_state(gstreamer::State::Playing)
-                .map_err(|e| PipelineError::StartFailed(format!("pipeline play: {e}")))?;
+            if let Err(e) = pipeline.set_state(gstreamer::State::Playing) {
+                // 2026-12-09 复核（recover 泄漏修复）：新实例已建成却无法进入 Playing，
+                // 必须按 GstInstance::stop() 的逆序拆除（stop_flag→join 线程→Null）——
+                // 否则 `?` 早退后 GLib MainLoop 线程与 pipeline 永久残留
+                // （stop_flag 无人置位，线程永不退出）。
+                stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = thread.join();
+                let _ = pipeline.set_state(gstreamer::State::Null);
+                return Err(PipelineError::StartFailed(format!("pipeline play: {e}")));
+            }
             self.instances.lock().unwrap().insert(
                 *handle,
                 GstInstance {
