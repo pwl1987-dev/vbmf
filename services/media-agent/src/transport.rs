@@ -93,15 +93,29 @@ pub fn parse_request(buf: &[u8]) -> Option<ParsedRequest> {
     if path.is_empty() || !path.starts_with('/') {
         return None;
     }
-    // Content-Length (仅取此头部; 缺失=空 body)。
-    let mut content_length = 0usize;
+    // Content-Length / Transfer-Encoding 严格解析（防请求走私，P2 / 2026-12-09 复核）：
+    // - 重复 Content-Length（无论值是否相同）⇒ 拒绝（绝不「后者覆盖」）；
+    // - 任何 Transfer-Encoding ⇒ 拒绝（本服务器不支持 chunked，绝不让 CL+TE 歧义进下游）；
+    // - 非数字 / 超限 ⇒ 拒绝。
+    let mut content_length: Option<usize> = None;
+    let mut saw_transfer_encoding = false;
     for line in lines.iter().skip(1) {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().ok()?;
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                if content_length.is_some() {
+                    return None; // 重复 Content-Length ⇒ 走私风险，拒绝
+                }
+                content_length = Some(value.trim().parse::<usize>().ok()?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                saw_transfer_encoding = true;
             }
         }
     }
+    if saw_transfer_encoding {
+        return None; // 不支持 chunked：拒绝而非歧义解析
+    }
+    let content_length = content_length.unwrap_or(0);
     if content_length > MAX_REQUEST_BYTES {
         return None;
     }
@@ -1074,5 +1088,31 @@ mod tests {
             observation_revision: 0,
             observation_lineage: uuid::Uuid::nil(),
         }
+    }
+
+    // ── 请求走私防护（2026-12-09 复核 P2）──────────────────────────────────
+
+    #[test]
+    fn parse_request_rejects_duplicate_content_length() {
+        let dup_same =
+            b"POST /api/v1/runtime HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi";
+        assert!(parse_request(dup_same).is_none(), "重复同值 CL 必须拒绝");
+        let dup_diff =
+            b"POST /api/v1/runtime HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi!";
+        assert!(parse_request(dup_diff).is_none(), "重复异值 CL 必须拒绝");
+    }
+
+    #[test]
+    fn parse_request_rejects_transfer_encoding() {
+        let te = b"POST /api/v1/runtime HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(parse_request(te).is_none(), "Transfer-Encoding 必须拒绝");
+    }
+
+    #[test]
+    fn parse_request_accepts_single_content_length() {
+        let ok = b"POST /api/v1/runtime HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi";
+        let req = parse_request(ok).expect("合法单 CL 必须解析");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body, b"hi".to_vec());
     }
 }
