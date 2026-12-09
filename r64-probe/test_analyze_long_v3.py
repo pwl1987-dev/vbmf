@@ -142,6 +142,25 @@ class LongStabilityV3Tests(unittest.TestCase):
             by = {g["name"]: g["status"] for g in mod.sidecar_gates(root, 7200)}
             self.assertEqual(by["v3_topology_constant"], "FAIL")
 
+    def test_rss_sentinel_and_missing_samples_are_invalid(self):
+        # 2026-12-10 复核回归：-1 哨兵/缺失/空值不得进入 RSS 统计（否则泄漏被拉低成假 PASS）。
+        valid, invalid = mod.rss_series([{"rss_kb": "-1"}, {"rss_kb": "1024"}, {"rss_kb": "2048"}])
+        self.assertEqual(valid, [1024, 2048])
+        self.assertEqual(invalid, 1)
+        self.assertEqual(mod.rss_series([{"rss_kb": ""}, {}]), ([], 2))
+        self.assertEqual(mod.rss_series([{"rss_kb": str(1000 + i)} for i in range(9)]),
+                         ([1000 + i for i in range(9)], 0))
+
+    def test_sidecar_non_monotonic_timestamps_fail_closed(self):
+        # 2026-12-10 复核回归：重复/倒序 ts 必须显式 FAIL（coverage 用排序去重值计算，
+        # 但原始采集序列的非单调事实不能被洗掉）。
+        for tss in ([1000, 1000], [1000, 940]):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._write_sidecar_csv(root, [self._sidecar_row(t) for t in tss])
+                by = {g["name"]: g["status"] for g in mod.sidecar_gates(root, 60)}
+                self.assertEqual(by["v3_sidecar_timestamps_monotonic"], "FAIL", tss)
+
     def test_smoke_params_are_pinned_and_formal_profiles_unchanged(self):
         # --smoke accepts only the fixed harness-smoke profile (120s/6/replay=5).
         self.assertIsNone(mod.smoke_args_error(True, 120, 6, 5))

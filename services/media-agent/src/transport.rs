@@ -600,7 +600,17 @@ pub fn serve_connection(mut stream: TcpStream, ctx: &TransportContext) {
 /// 单 accept 铁证的修复）。残留如实: 无连接数上限（诊断 127.0.0.1 回环
 /// 绑定前提; 正式化归反向代理层）。
 pub fn serve_forever(listener: TcpListener, ctx: TransportContext) {
-    for stream in listener.incoming().flatten() {
+    loop {
+        // 2026-12-10 复核：`incoming().flatten()` 会静默丢弃 accept 错误并立即
+        // 重试——EMFILE/ENFILE 下管理面线程 100% CPU 自旋。显式记录并退避。
+        let (stream, _peer) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                tracing::error!(error = %e, "管理面 accept 失败 (退避 100ms)");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+        };
         // 并发连接上限：超限直接关闭（不 spawn 线程），防线程/FD 耗尽。
         if ACTIVE_CONNECTIONS.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
             tracing::warn!(

@@ -438,6 +438,27 @@ impl PipelineHealth {
         }
         self.audio_last_pts = Some(pts);
     }
+
+    /// **recover 语义（2026-12-10 复核修复）**: 同一 handle 由新管线实例接管时，
+    /// 实例作用域健康必须清零——否则旧实例的 sticky `NonMonotonic`（新实例首帧
+    /// PTS 必然小于旧 `last_pts` → 永久 NonMonotonic）、旧 `last_error`、旧
+    /// `acceptance`（含 EOS/error 计数）与旧 `started_at`（C 窗口把 recover 前
+    /// 的时间也计入 → 新实例秒过稳定性窗口）会跨实例污染，使健康面说谎。
+    ///
+    /// **保留**累计帧数与 `bus_event_count`：诊断累计值，不参与 PTS/acceptance
+    /// 判定；重置它们会让 watchdog 的 c4(计数增长) 短暂误判并丢失现场证据。
+    pub fn reset_after_recover(&mut self, started_at_unix_s: i64) {
+        self.video_first_pts = None;
+        self.audio_first_pts = None;
+        self.video_last_pts = None;
+        self.audio_last_pts = None;
+        self.video_pts_state = PtsMonotonicity::Unknown;
+        self.audio_pts_state = PtsMonotonicity::Unknown;
+        self.last_error = None;
+        self.acceptance = MediaRt01Acceptance::default();
+        self.started_at = Some(started_at_unix_s);
+        self.playing = true;
+    }
 }
 
 impl Default for PipelineHealth {
@@ -1735,6 +1756,46 @@ mod tests {
         h.observe_video_pts(500); // 回退 -> NonMonotonic
         h.observe_video_pts(2000); // 后续正常帧不得自动恢复
         assert_eq!(h.video_pts_state, PtsMonotonicity::NonMonotonic);
+    }
+
+    #[test]
+    fn recover_reset_clears_sticky_health_across_instances() {
+        // 2026-12-10 复核回归：recover 后旧实例的 sticky NonMonotonic / last_error /
+        // acceptance / started_at 不得污染新实例（否则新实例首帧 PTS 恒小于旧 last_pts
+        // → 永久 NonMonotonic；旧 started_at → 新实例秒过 C 稳定性窗口）。
+        let mut h = PipelineHealth {
+            video_frame_count: 500,
+            bus_event_count: 42,
+            ..PipelineHealth::default()
+        };
+        h.observe_video_pts(9_000_000_000);
+        h.observe_audio_pts(9_000_000_000);
+        h.video_first_pts = Some(9_000_000_000);
+        h.audio_first_pts = Some(9_000_000_000);
+        h.observe_video_pts(1); // 旧实例回退 → sticky NonMonotonic
+        h.last_error = Some("old pipeline error".into());
+        h.acceptance.c_pipeline_errors = 3;
+        h.acceptance.c_unexpected_eos = 2;
+        h.started_at = Some(1);
+
+        h.reset_after_recover(1_700_000_000);
+
+        assert_eq!(h.video_pts_state, PtsMonotonicity::Unknown);
+        assert_eq!(h.audio_pts_state, PtsMonotonicity::Unknown);
+        assert!(h.video_first_pts.is_none() && h.video_last_pts.is_none());
+        assert!(h.audio_first_pts.is_none() && h.audio_last_pts.is_none());
+        assert!(h.last_error.is_none());
+        assert_eq!(h.acceptance, MediaRt01Acceptance::default());
+        assert_eq!(h.started_at, Some(1_700_000_000));
+        assert!(h.playing);
+        // 诊断累计值保留（不参与健康判定；重置会误伤 watchdog c4）。
+        assert_eq!(h.video_frame_count, 500);
+        assert_eq!(h.bus_event_count, 42);
+        // 新实例首帧（PTS 从 0 重新起）必须是 ValidMonotonic，而非被判回退。
+        h.observe_video_pts(1);
+        h.observe_audio_pts(1);
+        assert_eq!(h.video_pts_state, PtsMonotonicity::ValidMonotonic);
+        assert_eq!(h.audio_pts_state, PtsMonotonicity::ValidMonotonic);
     }
 
     #[test]

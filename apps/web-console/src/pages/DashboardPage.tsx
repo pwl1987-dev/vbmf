@@ -39,7 +39,10 @@ interface CmdState {
 export function DashboardPage(): React.JSX.Element {
   const [runtime, setRuntime] = useState<RuntimeSnapshot | null>(null);
   const [alarms, setAlarms] = useState<AlarmItem[]>([]);
+  // 2026-12-10 复核（告警假清零）：alarms 拉取失败绝不能被当成「0 事故」。
+  const [alarmError, setAlarmError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const refreshInflight = useRef(false);
   const [four, dispatchFour] = useReducer(reduceFourState, initialFourState());
   const [cmd, setCmd] = useState<CmdState>({ command: null, polling: false, error: null });
   const [busy, setBusy] = useState(false);
@@ -47,16 +50,29 @@ export function DashboardPage(): React.JSX.Element {
   const journeySidRef = useRef<string | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
-    const [rt, al] = await Promise.all([getRuntime(), getAlarms({ active: true, limit: 10 })]);
-    if (rt.kind === "ok") {
-      setRuntime(rt.body);
-      const running = rt.body.sessions.find((s) => s.state === "running")?.id ?? null;
-      dispatchFour({ kind: "OBSERVE", runtime: rt.body, sessionId: journeySidRef.current ?? running });
-      setError(null);
-    } else {
-      setError(`${rt.envelope.error.code}: ${rt.envelope.error.message}`);
+    // 慢请求 >5s 时不叠加（旧 snapshot 覆盖新状态 + 读桶放大）。
+    if (refreshInflight.current) return;
+    refreshInflight.current = true;
+    try {
+      const [rt, al] = await Promise.all([getRuntime(), getAlarms({ active: true, limit: 10 })]);
+      if (rt.kind === "ok") {
+        setRuntime(rt.body);
+        const running = rt.body.sessions.find((s) => s.state === "running")?.id ?? null;
+        dispatchFour({ kind: "OBSERVE", runtime: rt.body, sessionId: journeySidRef.current ?? running });
+        setError(null);
+      } else {
+        setError(`${rt.envelope.error.code}: ${rt.envelope.error.message}`);
+      }
+      if (al.kind === "ok") {
+        setAlarms(al.body.alarms);
+        setAlarmError(null);
+      } else {
+        // 失败即未知，禁止继续显示旧的 0/绿色（false all-clear）。
+        setAlarmError(`${al.envelope.error.code}: ${al.envelope.error.message}`);
+      }
+    } finally {
+      refreshInflight.current = false;
     }
-    if (al.kind === "ok") setAlarms(al.body.alarms);
   }, []);
 
   // 5s cadence 轮询（CP-01C 限流：每台 24 次/分 ⇒ 240/分 读桶可容约 10 台同看；
@@ -155,7 +171,11 @@ export function DashboardPage(): React.JSX.Element {
         <StateItem dot="gray" label={t("dash.srs")} value={t("dash.na")} />
         <StateItem dot="gray" label={t("dash.rec")} value={t("dash.na")} />
         <StateItem dot="gray" label={t("dash.clock")} value={t("dash.na")} />
-        <StateItem dot={alarms.length > 0 ? "yellow" : "green"} label={t("dash.incidents")} value={String(alarms.length)} />
+        <StateItem
+          dot={alarmError !== null ? "gray" : alarms.length > 0 ? "yellow" : "green"}
+          label={t("dash.incidents")}
+          value={alarmError !== null ? t("dash.na") : alarms.length >= 10 ? "10+" : String(alarms.length)}
+        />
       </div>
 
       <div className="dash-main">

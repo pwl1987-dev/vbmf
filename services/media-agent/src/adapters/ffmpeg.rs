@@ -772,7 +772,12 @@ impl MediaBackend for FFmpegBackend {
             return Vec::new();
         };
         match child.try_wait() {
-            Ok(None) => Vec::new(),
+            Ok(None) => {
+                // 2026-12-10 复核：观测恢复正常即清 latch——否则一次瞬时错误后，
+                // 同一子进程代数内的后续错误永远静默（Err(_) => Vec::new()）。
+                instance.observe_error_reported = false;
+                Vec::new()
+            }
             Ok(Some(status)) => {
                 instance.child = None;
                 // D9: reader joined after reaping; the bounded ring reduces to
@@ -802,6 +807,9 @@ impl MediaBackend for FFmpegBackend {
                 };
                 vec![event]
             }
+            // EINTR 是瞬时中断（信号/调度），不是子进程生命周期证据：下一 tick 重试，
+            // 不占用"已上报"latch（否则一次 EINTR 会把后续真实错误永久静音）。
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Vec::new(),
             Err(e) if !instance.observe_error_reported => {
                 instance.observe_error_reported = true;
                 vec![Self::event(

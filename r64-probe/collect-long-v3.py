@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import urllib.request
 
@@ -164,6 +165,18 @@ def main() -> int:
                 fd, sockets = fd_counts(pid)
             except OSError:
                 break
+            required = ("VmRSS", "RssAnon", "VmData", "Threads")
+            missing = [k for k in required if k not in st]
+            if missing:
+                # 2026-12-10 复核：进程退出瞬间 /proc/<pid>/status 可能缺字段。
+                # 绝不写 -1 哨兵行——analyzer 会把 -1 当真实 RSS，拉低后段均值并
+                # 破坏单调性，使泄漏被误判 PASS。没有可信样本就结束采样，
+                # 覆盖率门禁会如实暴露窗口不足。
+                print(
+                    f"collector: /proc/{pid}/status missing {missing}; ending sampling",
+                    file=sys.stderr,
+                )
+                break
             hs, hlat, h = get_json("http://127.0.0.1:8080/health")
             rs, rlat, rt = get_json("http://127.0.0.1:8080/api/v1/runtime")
             sessions = rt.get("sessions") if isinstance(rt, dict) else []
@@ -178,11 +191,11 @@ def main() -> int:
                 break
             w.writerow({
                 "ts": int(time.time()),
-                "rss_kb": st.get("VmRSS", -1),
-                "rssanon_kb": st.get("RssAnon", -1),
-                "vmdata_kb": st.get("VmData", -1),
+                "rss_kb": st["VmRSS"],
+                "rssanon_kb": st["RssAnon"],
+                "vmdata_kb": st["VmData"],
                 "fd": fd,
-                "threads": st.get("Threads", -1),
+                "threads": st["Threads"],
                 "socket_fds": sockets,
                 "health_status": hs,
                 "health_latency_ms": f"{hlat:.3f}",

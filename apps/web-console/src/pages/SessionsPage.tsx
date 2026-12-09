@@ -58,15 +58,24 @@ export function SessionsPage(): React.JSX.Element {
 
   useEffect(() => {
     let cancelled = false;
+    // 2026-12-10 复核：慢请求 > 2s 时禁止叠加（旧 snapshot 可能覆盖新状态并
+    // 放大读桶限流）。in-flight 互斥只跳过本 tick，不取消在途请求。
+    let inflight = false;
     async function tick(): Promise<void> {
-      const res = await getRuntime();
-      if (cancelled) return;
-      if (res.kind === "ok") {
-        setRuntime(res.body);
-        setRuntimeError(null);
-        dispatchFour({ kind: "OBSERVE", runtime: res.body, sessionId: pickSessionId() });
-      } else {
-        setRuntimeError(res.envelope.error.message);
+      if (inflight) return;
+      inflight = true;
+      try {
+        const res = await getRuntime();
+        if (cancelled) return;
+        if (res.kind === "ok") {
+          setRuntime(res.body);
+          setRuntimeError(null);
+          dispatchFour({ kind: "OBSERVE", runtime: res.body, sessionId: pickSessionId() });
+        } else {
+          setRuntimeError(res.envelope.error.message);
+        }
+      } finally {
+        inflight = false;
       }
     }
     void tick();
@@ -80,6 +89,9 @@ export function SessionsPage(): React.JSX.Element {
   }, []);
 
   async function onStart(): Promise<void> {
+    // 2026-12-10 复核（双击双 session）：命令在途时重复点击会生成新的
+    // idempotency key，agent 幂等表无法去重 → 可能启动两条 pipeline。
+    if (rowsRef.current[0]?.polling === true) return;
     const deviceId = intentDeviceId.trim();
     if (deviceId.length === 0) {
       updateRow(0, { error: t("sessions.err_device") });
@@ -103,6 +115,7 @@ export function SessionsPage(): React.JSX.Element {
   }
 
   async function onStop(): Promise<void> {
+    if (rowsRef.current[1]?.polling === true) return;
     const sid = pickSessionId();
     if (sid === null) {
       updateRow(1, { error: t("sessions.err_no_session") });
@@ -121,6 +134,7 @@ export function SessionsPage(): React.JSX.Element {
   }
 
   async function onRelease(): Promise<void> {
+    if (rowsRef.current[2]?.polling === true) return;
     const sid = pickReleaseSessionId();
     if (sid === null) {
       updateRow(2, { error: t("sessions.err_no_session") });
@@ -225,7 +239,9 @@ export function SessionsPage(): React.JSX.Element {
           </div>
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
-          <button className="primary" onClick={() => void onStart()}>{t("sessions.btn_start")}</button>
+          <button className="primary" onClick={() => void onStart()} disabled={rows[0]?.polling === true}>
+            {t("sessions.btn_start")}
+          </button>
         </div>
         <CommandRowView row={rows[0]} />
       </div>
@@ -233,7 +249,9 @@ export function SessionsPage(): React.JSX.Element {
       <div className="panel">
         <h2>{t("sessions.stop_title")}</h2>
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button className="secondary" onClick={() => void onStop()}>{t("sessions.btn_stop")}</button>
+          <button className="secondary" onClick={() => void onStop()} disabled={rows[1]?.polling === true}>
+            {t("sessions.btn_stop")}
+          </button>
         </div>
         <CommandRowView row={rows[1]} />
       </div>
@@ -241,7 +259,9 @@ export function SessionsPage(): React.JSX.Element {
       <div className="panel">
         <h2>{t("sessions.release_title")}</h2>
         <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button className="danger" onClick={() => void onRelease()}>{t("sessions.btn_release")}</button>
+          <button className="danger" onClick={() => void onRelease()} disabled={rows[2]?.polling === true}>
+            {t("sessions.btn_release")}
+          </button>
         </div>
         <CommandRowView row={rows[2]} />
       </div>

@@ -91,6 +91,7 @@ export class VbmfTransport {
     const relayCallerAbort = (): void => controller.abort();
     opts.signal?.addEventListener("abort", relayCallerAbort, { once: true });
     let response: Response;
+    let text: string;
     try {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         method: opts.method ?? "GET",
@@ -98,6 +99,9 @@ export class VbmfTransport {
         ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
         signal: controller.signal,
       });
+      // 2026-12-10 复核：body 读取仍在超时/取消覆盖内——原实现收到响应头即
+      // clearTimeout，headers-then-stall 的服务端会让调用永久 pending。
+      text = await response.text();
     } catch (err) {
       throw networkFailureError(err);
     } finally {
@@ -105,7 +109,6 @@ export class VbmfTransport {
       opts.signal?.removeEventListener("abort", relayCallerAbort);
     }
 
-    const text = await response.text();
     let parsed: unknown;
     try {
       parsed = text.length === 0 ? null : JSON.parse(text);

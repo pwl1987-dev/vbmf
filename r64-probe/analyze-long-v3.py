@@ -69,12 +69,17 @@ def v2(ev: Path, rows: list[dict[str, str]], expected_cycles: int) -> tuple[list
     fds = [int(r["fd"]) for r in rows]
     gs.append(gate("v2_fd_bounded", mean(fds[-3:]) <= mean(fds[:3])+8, f"first3={mean(fds[:3]):.1f} last3={mean(fds[-3:]):.1f}"))
 
-    rss = [int(r["rss_kb"]) for r in rows]
-    n3 = len(rss)//3
-    mono = all(rss[i+1] > rss[i] for i in range(len(rss)-1))
-    first3 = mean(rss[:n3])/1024
-    last3 = mean(rss[-n3:])/1024
-    gs.append(gate("v2_rss_bounded", last3 <= first3+50 and not mono, f"first_third={first3:.1f}MB last_third={last3:.1f}MB delta={last3-first3:.1f}MB monotonic={mono}"))
+    rss, invalid_rss = rss_series(rows)
+    if len(rss) < 2:
+        gs.append(gate("v2_rss_bounded", False,
+                       f"valid_rss_samples={len(rss)} invalid_samples={invalid_rss}"))
+    else:
+        n3 = max(1, len(rss)//3)
+        mono = all(rss[i+1] > rss[i] for i in range(len(rss)-1))
+        first3 = mean(rss[:n3])/1024
+        last3 = mean(rss[-n3:])/1024
+        gs.append(gate("v2_rss_bounded", invalid_rss == 0 and last3 <= first3+50 and not mono,
+                       f"first_third={first3:.1f}MB last_third={last3:.1f}MB delta={last3-first3:.1f}MB monotonic={mono} invalid_samples={invalid_rss}"))
 
     sws = [int(r["sw_epoch"]) for r in rows]
     consecutive = all(sws[i+1] == sws[i]+1 for i in range(len(sws)-1))
@@ -247,6 +252,15 @@ def _int_or_none(row: dict[str, str], key: str) -> int | None:
         return None
 
 
+def rss_series(rows: list[dict[str, str]]) -> tuple[list[int], int]:
+    """RSS 样本校验（2026-12-10 复核）：缺失/非正数（旧 collector 的 -1 哨兵）
+    绝不进入统计——-1 会拉低后三分之一均值并破坏单调性，使泄漏被误判 PASS。
+    返回 (有效序列, 无效样本数)；无效数 > 0 时调用方必须 fail-closed。"""
+    raw = [_int_or_none(r, "rss_kb") for r in rows]
+    invalid = sum(1 for v in raw if v is None or v <= 0)
+    return [v for v in raw if v is not None and v > 0], invalid
+
+
 def sidecar_steady(row: dict[str, str]) -> bool:
     """A sidecar sample belongs to the Capturing steady state only when the
     full control-plane surface is up: HTTP 200 on both endpoints plus the
@@ -297,13 +311,18 @@ def sidecar_gates(ev: Path, target_seconds: int):
         sockets.append(s if s is not None else 10**9)
     n=max(1,len(sockets)//10); base=median(sockets[:n]); tail=median(sockets[-n:])
     socket_ok=max(sockets)<=base+4 and tail<=base+2
-    wts=[]
+    raw_wts=[]
     for r in window:
         t=_int_or_none(r,"ts")
         if t is not None:
-            wts.append(t)
+            raw_wts.append(t)
+    # 2026-12-10 复核：重复/乱序时间戳必须先排序去重再算覆盖（否则 coverage 可正可负、
+    # 甚至重叠样本虚增窗口）；同时把「原始序列非严格递增」显式 fail-closed 暴露。
+    wts=sorted(set(raw_wts))
+    ts_monotonic=len(raw_wts)>=2 and all(raw_wts[i+1] > raw_wts[i] for i in range(len(raw_wts)-1))
     coverage=(wts[-1]-wts[0]) if len(wts)>=2 else 0
     gs.append(gate("v3_sidecar_coverage", coverage >= max(0,target_seconds-60), f"active_window={coverage}s target>={max(0,target_seconds-60)}s {diag}"))
+    gs.append(gate("v3_sidecar_timestamps_monotonic", ts_monotonic, f"samples={len(raw_wts)} unique={len(wts)}"))
     gs.append(gate("v3_sidecar_http_200",health_ok,diag))
     gs.append(gate("v3_topology_constant",topo_ok,f"{diag} {want}"))
     gs.append(gate("v3_sidecar_drop_clock_zero",zero_ok,diag))
