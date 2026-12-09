@@ -28,6 +28,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
@@ -44,6 +45,20 @@ use crate::session::SessionId;
 
 /// 请求体限长 (1 MiB, 防内存放大)。
 pub const MAX_REQUEST_BYTES: usize = 1_048_576;
+
+/// 管理面并发连接上限（防线程/FD 耗尽；无认证管理面的资源兜底）。
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// 单请求总读时限（防 slowloris 逐字节拖死连接线程——每读 10s 超时挡不住持续微流）。
+const MAX_REQUEST_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// 连接计数守卫：线程退出（含 panic unwind）时归还计数。
+struct ActiveConnGuard;
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// 非 UUID 字符串 command_id 的确定性 v5 派生命名空间 (幂等键稳定)。
 /// 固定 128-bit 常量 (8-4-4-4-12 形态, 32 hex 数字)。
@@ -508,10 +523,15 @@ fn serve_hls_file(
 /// 读模型: 累积至 `parse_request` 成功 (头部+body 完整) 或连接关闭/超限;
 /// 由 `serve_forever` 在每连接一线程内调用（R63-B1——慢读者只阻塞自身）。
 pub fn serve_connection(mut stream: TcpStream, ctx: &TransportContext) {
+    let started = std::time::Instant::now();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut parsed: Option<ParsedRequest> = None;
     loop {
+        // 总请求时限：slowloris 每 9s 发 1 字节可绕过单次 10s read timeout，必须有总量上限。
+        if started.elapsed() > MAX_REQUEST_DURATION {
+            break;
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break, // 对端关闭。
             Ok(n) => {
@@ -581,12 +601,25 @@ pub fn serve_connection(mut stream: TcpStream, ctx: &TransportContext) {
 /// 绑定前提; 正式化归反向代理层）。
 pub fn serve_forever(listener: TcpListener, ctx: TransportContext) {
     for stream in listener.incoming().flatten() {
+        // 并发连接上限：超限直接关闭（不 spawn 线程），防线程/FD 耗尽。
+        if ACTIVE_CONNECTIONS.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNECTIONS {
+            tracing::warn!(
+                limit = MAX_CONCURRENT_CONNECTIONS,
+                "管理面连接数达上限，拒绝新连接"
+            );
+            drop(stream);
+            continue;
+        }
         // P1b: socket 超时（review Important#4）——每连接线程内防停滞读者
         // /空闲连接永久占用（原型级加固; 正式化记档 §7）。
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+        ACTIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         let ctx = ctx.clone();
-        std::thread::spawn(move || serve_connection(stream, &ctx));
+        std::thread::spawn(move || {
+            let _guard = ActiveConnGuard;
+            serve_connection(stream, &ctx);
+        });
     }
 }
 
