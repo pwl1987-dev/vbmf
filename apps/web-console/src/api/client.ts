@@ -57,11 +57,17 @@ function assertSameOrigin(url: string): void {
   }
 }
 
+/** 客户端默认超时（ms）：挂起的 fetch 不再永久 pending。后端 command.dispatch
+ *  上限 10s（agentControlClient），此处取 30s 兜底网络/排队抖动；可被 timeoutMs 覆盖。 */
+const API_FETCH_TIMEOUT_MS = 30_000;
+
 interface RequestInit {
   method?: "GET" | "POST" | "DELETE";
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** 覆盖默认超时（ms）；特殊长请求或测试用。 */
+  timeoutMs?: number;
   /** 测试注入：替代全局 fetch。生产路径不传。 */
   fetchImpl?: typeof fetch;
 }
@@ -78,16 +84,21 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   }
 
   const fetchImpl = init.fetchImpl ?? fetch;
+  // 默认超时 + 调用方 signal 取先触发者：挂起的 fetch 不再永久 pending。
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? API_FETCH_TIMEOUT_MS);
+  const relayCallerAbort = (): void => controller.abort();
+  init.signal?.addEventListener("abort", relayCallerAbort, { once: true });
   let response: Response;
   try {
     response = await fetchImpl(path, {
       method: init.method ?? "GET",
       headers,
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
-      ...(init.signal !== undefined ? { signal: init.signal } : {}),
+      signal: controller.signal,
     });
   } catch (err) {
-    // 网络层失败（Fastify 不可达、CORS、abort）→ 统一视为 DEPENDENCY_UNAVAILABLE。
+    // 网络层失败（Fastify 不可达、CORS、abort/超时）→ 统一视为 DEPENDENCY_UNAVAILABLE。
     const message = err instanceof Error ? err.message : String(err);
     const envelope: ErrorEnvelope = {
       error: {
@@ -98,6 +109,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       },
     };
     return { kind: "error", status: 0, envelope };
+  } finally {
+    clearTimeout(timer);
+    init.signal?.removeEventListener("abort", relayCallerAbort);
   }
 
   if (response.status === 429) {
