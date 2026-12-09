@@ -512,8 +512,10 @@ fn main() {
                             Ok(()) => {
                                 tracing::info!(gst_version = ?media_agent::adapters::gstreamer::gstreamer_runtime_version(), "GStreamer runtime version (evidence)");
                                 tracing::info!(session = %sid, "P0-7A Session create+start 全链通过 (SessionManager owner)");
-                                *agent_state.lock().unwrap() =
-                                    media_agent::health::AgentState::Capturing;
+                                // 2026-12-10 复核（健康说谎）：start 成功只证明管线启动，
+                                // 不得乐观写 Capturing。状态由 watchdog 折叠
+                                // SessionStateChanged{Running}→Starting，只有
+                                // SignalVerified（首帧+PTS 单调）后才 Capturing。
                                 // watchdog 继续 Supervise pipeline (recover 前重验 lease 不变量保留)。
                                 // A2-8-02-E: 双输入诊断会话 → ProgramExecutionRuntime 接线
                                 // （组合根装配; program 执行资源唯一 owner=creator=destroyer;

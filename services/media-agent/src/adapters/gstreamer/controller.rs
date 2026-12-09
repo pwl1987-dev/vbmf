@@ -37,6 +37,18 @@ pub struct GStreamerPipelineController {
     /// 旧 `launch()` 内部 Bin 未留存, start/recover 无对象可操作). 非 gstreamer 构建无此字段.
     #[cfg(feature = "gstreamer-backend")]
     instances: Mutex<HashMap<PipelineHandle, GstInstance>>,
+    /// 2026-12-10 复核（recover 失败可重试）：管线计划登记表，独立于实例存在。
+    /// recover 会先移除旧实例；若 build/set_state 失败，plan 若只存在实例里，
+    /// handle 将永久无法 recover（后续调用报"未知 handle"），管线死亡却无重试路径。
+    /// 计划生命周期 = prepare…stop。
+    #[cfg(feature = "gstreamer-backend")]
+    recover_plans: Mutex<HashMap<PipelineHandle, PipelinePlan>>,
+    /// 2026-12-10 复核（stop/recover 竞态）：已 stop 的 handle 退休集合。
+    /// recover 在 retired 锁内完成「查 retired + 插入实例」，stop 在同一锁内
+    /// 完成「置 retired + 移除实例」——否则 recover 可能把 stop 已清理的
+    /// 管线复活成孤儿（设备被占、会话已释放）。
+    #[cfg(feature = "gstreamer-backend")]
+    retired: Mutex<std::collections::HashSet<PipelineHandle>>,
     /// A2-8-02-G/H: Bridge 观测统计——分流分支 pad probe 实测（帧计数/
     /// 最后 PTS/三态单调, 按 (handle, channel, plane)）。runtime
     /// observation fact, 与 GstInstance.media_taps 静态簿记严格分层
@@ -192,6 +204,10 @@ impl GStreamerPipelineController {
             #[cfg(feature = "gstreamer-backend")]
             instances: Mutex::new(HashMap::new()),
             #[cfg(feature = "gstreamer-backend")]
+            recover_plans: Mutex::new(HashMap::new()),
+            #[cfg(feature = "gstreamer-backend")]
+            retired: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "gstreamer-backend")]
             bridge_stats: std::sync::Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "gstreamer-backend")]
             bridge_clock_origin: std::time::Instant::now(),
@@ -227,6 +243,11 @@ impl PipelineController for GStreamerPipelineController {
                         .unwrap_or(0),
                 );
             }
+            // 计划登记（recover 重试的唯一事实源，生命周期到 stop）。
+            self.recover_plans
+                .lock()
+                .unwrap()
+                .insert(handle, plan.clone());
             self.instances.lock().unwrap().insert(
                 handle,
                 GstInstance {
@@ -277,12 +298,22 @@ impl PipelineController for GStreamerPipelineController {
         #[cfg(feature = "gstreamer-backend")]
         {
             let plan = {
-                let guard = self.instances.lock().unwrap();
-                guard.get(handle).map(|i| i.plan.clone()).ok_or_else(|| {
-                    PipelineError::StartFailed(format!(
-                        "未知 pipeline handle (recover): {handle:?}"
-                    ))
-                })?
+                // 先取实例内计划（正常路径），实例缺席时回退到独立计划登记表——
+                // 上一次 recover 失败已把实例移除，若只依赖实例，handle 将永久
+                // 不可恢复（后续每次 recover 都报"未知 handle"，管线死亡无重试）。
+                let from_instance = self
+                    .instances
+                    .lock()
+                    .unwrap()
+                    .get(handle)
+                    .map(|i| i.plan.clone());
+                from_instance
+                    .or_else(|| self.recover_plans.lock().unwrap().get(handle).cloned())
+                    .ok_or_else(|| {
+                        PipelineError::StartFailed(format!(
+                            "未知 pipeline handle (recover): {handle:?}"
+                        ))
+                    })?
             };
             // 停止并丢弃旧实例: 通知 GLib 线程退出 + join + 释放 DeckLink 设备.
             // A2-8-02-D: 旧实例销毁前捕获 tap 簿记（重建后重放——唯一事实源）。
@@ -295,6 +326,11 @@ impl PipelineController for GStreamerPipelineController {
             };
             if let Some(mut old) = self.instances.lock().unwrap().remove(handle) {
                 old.stop();
+            }
+            // 旧实例已拆除：健康面必须立即诚实翻假（build/Playing 失败时不得
+            // 继续显示旧实例的 playing=true）。
+            if let Some(hp) = crate::pipeline_events::health_arc(handle) {
+                hp.lock().unwrap().playing = false;
             }
             // STAB-O4 E4-1: 旧实例 anatomy 移除 (build_pipeline 随后重注册新实例)。
             crate::pipeline_events::ingest_anatomy_remove(handle);
@@ -312,22 +348,44 @@ impl PipelineController for GStreamerPipelineController {
                 let _ = pipeline.set_state(gstreamer::State::Null);
                 return Err(PipelineError::StartFailed(format!("pipeline play: {e}")));
             }
-            self.instances.lock().unwrap().insert(
-                *handle,
-                GstInstance {
-                    pipeline,
-                    plan,
-                    bus_rx,
-                    stop_flag,
-                    thread: Some(thread),
-                    media_taps: Vec::new(),
-                    // RH-BUS-02: 旧实例槽随实例销毁, 新实例新槽——fatal
-                    // fallback 生命周期自然重置。
-                    fatal_fallback,
-                },
-            );
+            // 2026-12-10 复核（stop/recover 竞态）：retired 锁内完成「退休检查 +
+            // 实例插入」，与 stop 的「置退休 + 移除实例」原子互斥。若 handle 已
+            // 被 stop，本次重建必须整体拆除，绝不复活成孤儿管线。
+            {
+                let retired = self.retired.lock().unwrap();
+                if retired.contains(handle) {
+                    stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = thread.join();
+                    let _ = pipeline.set_state(gstreamer::State::Null);
+                    return Err(PipelineError::StartFailed(format!(
+                        "pipeline handle 已 stop，recover 拒绝复活: {handle:?}"
+                    )));
+                }
+                self.instances.lock().unwrap().insert(
+                    *handle,
+                    GstInstance {
+                        pipeline,
+                        plan,
+                        bus_rx,
+                        stop_flag,
+                        thread: Some(thread),
+                        media_taps: Vec::new(),
+                        // RH-BUS-02: 旧实例槽随实例销毁, 新实例新槽——fatal
+                        // fallback 生命周期自然重置。
+                        fatal_fallback,
+                    },
+                );
+            }
+            // 2026-12-10 复核（健康跨 recover 污染）：新实例接管同一 handle 时，
+            // 实例作用域健康必须清零（PTS 基准/首帧/单调性/last_error/acceptance/
+            // C 窗口起点）——旧实例的 sticky NonMonotonic 会让新实例首帧即判回退，
+            // 旧 started_at 会让新实例秒过稳定性窗口。
             if let Some(hp) = crate::pipeline_events::health_arc(handle) {
-                hp.lock().unwrap().playing = true;
+                let started_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                hp.lock().unwrap().reset_after_recover(started_at);
             }
             // A2-8-02-D: attachment replay——新管线上按簿记重放 tap（失败
             // 不阻断 recover 本体: 管线已恢复, tap 恢复失败诚实记录降级）。
@@ -384,13 +442,22 @@ impl MediaBackend for GStreamerPipelineController {
     /// P0-2 补齐契约 `stop`: 通知 Bus watch 退出 + `set_state(Null)` 释放 DeckLink +
     /// 从实例表/健康表移除 (防句柄与健康条目泄漏)。
     fn stop(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
-        let inst = {
-            let mut guard = self.instances.lock().unwrap();
-            guard.remove(handle)
+        // 2026-12-10 复核（stop/recover 竞态）：retired 锁内「置退休 + 移除实例」，
+        // 与 recover 的「查退休 + 插入实例」原子互斥——否则晚到的 recover 会在
+        // stop 清理后把管线复活，形成脱离会话的孤儿 DeckLink 管线。
+        let (inst, plan_known) = {
+            let mut retired = self.retired.lock().unwrap();
+            retired.insert(*handle);
+            let inst = self.instances.lock().unwrap().remove(handle);
+            // 已知 handle 但实例缺席 = 上一次 recover 已拆旧实例且重建失败。
+            // 此时 stop 仍须清理注册面（health/anatomy/plan），否则条目永久残留、
+            // active_pipelines 说谎；对会话而言停止已达成，按幂等成功返回。
+            let plan_known = self.recover_plans.lock().unwrap().contains_key(handle);
+            (inst, plan_known)
         };
         if let Some(mut inst) = inst {
             inst.stop();
-        } else {
+        } else if !plan_known {
             return Err(PipelineError::StartFailed(format!(
                 "未知 pipeline handle (stop): {handle:?}"
             )));
@@ -401,6 +468,7 @@ impl MediaBackend for GStreamerPipelineController {
             .remove(handle);
         // STAB-O4 E4-1: 终态注销同律清理 anatomy 条目 (防观测表泄漏)。
         crate::pipeline_events::ingest_anatomy_remove(handle);
+        self.recover_plans.lock().unwrap().remove(handle);
         Ok(())
     }
     fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
@@ -685,7 +753,19 @@ impl GStreamerPipelineController {
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                    // 2026-12-10 复核：不得把所有 appsink 错误折叠成 Eos——Flushing/
+                    // Error 分类丢失会把 stop/flush 误报成流结束并触发重启。
+                    let sample = sink.pull_sample().map_err(|err| {
+                        // BoolError 不携带 EOS/flushing 分类：用 sink 状态区分，
+                        // EOS 才映射 Eos，其余按真实 Error 上报（原实现一律 Eos）。
+                        let eos = sink.is_eos();
+                        tracing::warn!(handle = %handle.0, ?err, eos, "appsink pull_sample 失败");
+                        if eos {
+                            gstreamer::FlowError::Eos
+                        } else {
+                            gstreamer::FlowError::Error
+                        }
+                    })?;
                     let buf = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
                     if let Some(h) = crate::pipeline_events::health_arc(&handle) {
                         let mut h = h.lock().unwrap();
@@ -713,7 +793,17 @@ impl GStreamerPipelineController {
         sink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
-                    let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                    let sample = sink.pull_sample().map_err(|err| {
+                        // BoolError 不携带 EOS/flushing 分类：用 sink 状态区分，
+                        // EOS 才映射 Eos，其余按真实 Error 上报（原实现一律 Eos）。
+                        let eos = sink.is_eos();
+                        tracing::warn!(handle = %handle.0, ?err, eos, "appsink pull_sample 失败");
+                        if eos {
+                            gstreamer::FlowError::Eos
+                        } else {
+                            gstreamer::FlowError::Error
+                        }
+                    })?;
                     let buf = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
                     if let Some(h) = crate::pipeline_events::health_arc(&handle) {
                         let mut h = h.lock().unwrap();

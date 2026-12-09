@@ -320,8 +320,9 @@ fn apply_declared_mapping(
 /// 段内普通回退仍 sticky（plain 路径不动）: NonMonotonic 唯一解除条件=
 /// 下一个干净已声明边界; 普通单调帧永不自动恢复。
 fn note_declared_boundary(handle: PipelineHandle, plane: MediaPlane, mapped: u64) {
-    let registry = crate::pipeline_events::HEALTH_ARCS.lock().unwrap();
-    let Some(hp) = registry.get(&handle) else {
+    // 2026-12-10 复核（嵌套全局锁）：先 clone Arc 并释放 HEALTH_ARCS 全局锁，
+    // 再锁 per-pipeline health——per-frame 路径绝不允许持全局 registry 锁等待。
+    let Some(hp) = crate::pipeline_events::health_arc(&handle) else {
         return;
     };
     let mut h = hp.lock().unwrap();
@@ -941,7 +942,16 @@ fn attach_program_video_sink(
     sink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
-                let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                // 2026-12-10 复核：保留原始 FlowError，不得全部折叠为 Eos。
+                let sample = sink.pull_sample().map_err(|err| {
+                    let eos = sink.is_eos();
+                    tracing::warn!(handle = %handle.0, ?err, eos, "program video pull_sample 失败");
+                    if eos {
+                        gstreamer::FlowError::Eos
+                    } else {
+                        gstreamer::FlowError::Error
+                    }
+                })?;
                 let buf = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
                 // ⓪ R58 cutover fence 消费门: Armed 期间到达=在途尾差——
                 // consumed-as-cutover-discard（INV-F1: Arm 前入队旧世代
@@ -950,12 +960,8 @@ fn attach_program_video_sink(
                 if fences.discard_if_armed(MediaPlane::Video) {
                     return Ok(gstreamer::FlowSuccess::Ok);
                 }
-                if let Some(h) = crate::pipeline_events::HEALTH_ARCS
-                    .lock()
-                    .unwrap()
-                    .get(&handle)
-                {
-                    let mut h = h.lock().unwrap();
+                if let Some(hp) = crate::pipeline_events::health_arc(&handle) {
+                    let mut h = hp.lock().unwrap();
                     h.video_frame_count += 1;
                     if let Some(pts) = buf.pts().map(|c| c.nseconds()) {
                         if h.video_first_pts.is_none() {
@@ -979,18 +985,23 @@ fn attach_program_audio_sink(
     sink.set_callbacks(
         gstreamer_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
-                let sample = sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?;
+                // 2026-12-10 复核：保留原始 FlowError，不得全部折叠为 Eos。
+                let sample = sink.pull_sample().map_err(|err| {
+                    let eos = sink.is_eos();
+                    tracing::warn!(handle = %handle.0, ?err, eos, "program audio pull_sample 失败");
+                    if eos {
+                        gstreamer::FlowError::Eos
+                    } else {
+                        gstreamer::FlowError::Error
+                    }
+                })?;
                 let buf = sample.buffer().ok_or(gstreamer::FlowError::Error)?;
                 // ⓪ R58 cutover fence 消费门（video 平面对称——INV-F3 双面）。
                 if fences.discard_if_armed(MediaPlane::Audio) {
                     return Ok(gstreamer::FlowSuccess::Ok);
                 }
-                if let Some(h) = crate::pipeline_events::HEALTH_ARCS
-                    .lock()
-                    .unwrap()
-                    .get(&handle)
-                {
-                    let mut h = h.lock().unwrap();
+                if let Some(hp) = crate::pipeline_events::health_arc(&handle) {
+                    let mut h = hp.lock().unwrap();
                     h.audio_frame_count += 1;
                     if let Some(pts) = buf.pts().map(|c| c.nseconds()) {
                         if h.audio_first_pts.is_none() {
@@ -1842,6 +1853,7 @@ mod tests {
 
     fn input(device_id: Uuid, handle: u64) -> SessionInput {
         SessionInput {
+            source_ref: crate::source::SourceRef::Device(device_id),
             device_id,
             handle: PipelineHandle(handle),
         }

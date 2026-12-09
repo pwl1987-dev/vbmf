@@ -678,15 +678,13 @@ impl SessionManager {
     /// stop 全部句柄(逆序) → release allocation → release lease → release reservation)。
     pub fn start(&self, id: &SessionId) -> Result<(), SessionError> {
         let backend = Arc::clone(&self.backend);
-        let (intent, holder, mode) = {
-            let guard = self.sessions.lock().unwrap();
-            let inner = guard.get(id).ok_or(SessionError::UnknownSession(*id))?;
-            if inner.session.phase != SessionPhase::Leased
-                && inner.session.phase != SessionPhase::Binding
-            {
+        let (intent, holder, mode, from_phase) = {
+            let mut guard = self.sessions.lock().unwrap();
+            let inner = guard.get_mut(id).ok_or(SessionError::UnknownSession(*id))?;
+            let from = inner.session.phase;
+            if from != SessionPhase::Leased && from != SessionPhase::Binding {
                 return Err(SessionError::InvalidTransition(format!(
-                    "start 需要相位 Leased/Binding, 实际 {:?} (double-start 防护)",
-                    inner.session.phase
+                    "start 需要相位 Leased/Binding, 实际 {from:?} (double-start 防护)"
                 )));
             }
             if inner.session.pipeline.is_some() {
@@ -694,9 +692,18 @@ impl SessionManager {
                     "pipeline 已存在 (double-start 防护)".into(),
                 ));
             }
-            (inner.session.graphs.clone(), inner.holder, self.mode)
+            // 2026-12-10 复核（并发 double-start）：检查与 Starting 迁移必须同锁
+            // 完成。原实现先放锁再 set_phase，而 set_phase(from==to) 对第二个
+            // start 静默成功 → 双 materialize/allocate，第二个 rollback 会释放
+            // 第一个的租约/资源，留下孤儿管线。
+            inner.session.phase = SessionPhase::Starting;
+            (inner.session.graphs.clone(), inner.holder, self.mode, from)
         };
-        self.set_phase(id, SessionPhase::Starting)?;
+        self.emit(RuntimeEvent::SessionStateChanged {
+            session_id: id.0,
+            from: format!("{from_phase:?}").to_lowercase(),
+            to: "starting".into(),
+        });
 
         // D1 (RH-LC-01): CompletedStep journal — 首条 = create() 已持有的
         // lease/reservation; 之后每完成一步追加, 失败点统一逆序撤销。
@@ -845,15 +852,40 @@ impl SessionManager {
         }
 
         // 成功: RUNNING。
+        // 2026-12-10 复核（start/stop 竞态）：先把句柄装进会话（仍 Starting），
+        // 再发布 Running——否则 stop 落在「Running 已可见、handles 未安装」窗口
+        // 会拿到空句柄表，已 start 的管线不会被 backend.stop（孤儿 + 双采）。
+        // Starting 已原子占用，stop 在此阶段被白名单拒绝，不会再并发进入。
+        {
+            let mut guard = self.sessions.lock().unwrap();
+            let Some(inner) = guard.get_mut(id) else {
+                // 会话被并发终态清理：已 start 的句柄必须回收，不可静默孤儿。
+                let reason = "会话在 start 完成前消失".to_string();
+                self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                return Err(SessionError::UnknownSession(*id));
+            };
+            inner.session.pipeline = Some(handle);
+            inner.session.inputs = inputs;
+            inner.session.health.last_ok_at = Some(Self::now_ms() as i64);
+        }
         // P0-2: 粗态/相位经白名单守卫迁移 (Starting → Running)。
-        self.set_phase(id, SessionPhase::Running)?;
-        let mut guard = self.sessions.lock().unwrap();
-        let inner = guard.get_mut(id).expect("session registered");
-        inner.session.pipeline = Some(handle);
-        inner.session.inputs = inputs;
-        Self::transition_state(&mut inner.session.state, SessionState::Running)?;
-        inner.session.health.last_ok_at = Some(Self::now_ms() as i64);
-        drop(guard);
+        if let Err(e) = self.set_phase(id, SessionPhase::Running) {
+            let reason = format!("publish running: {e}");
+            self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+            // 失败会话不得投影出活动输入（句柄已由 journal 逆序 stop）。
+            if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                inner.session.pipeline = None;
+                inner.session.inputs.clear();
+            }
+            return Err(e);
+        }
+        {
+            let mut guard = self.sessions.lock().unwrap();
+            let Some(inner) = guard.get_mut(id) else {
+                return Err(SessionError::UnknownSession(*id));
+            };
+            Self::transition_state(&mut inner.session.state, SessionState::Running)?;
+        }
         self.emit(RuntimeEvent::SessionStateChanged {
             session_id: id.0,
             from: "reserved".into(),
@@ -865,17 +897,29 @@ impl SessionManager {
     /// 停止会话: Backend.stop → release allocation → release lease → release reservation
     /// → Releasing→Released (精确逆序)。double-stop 返回 InvalidTransition (close 幂等)。
     pub fn stop(&self, id: &SessionId) -> Result<(), SessionError> {
-        let (handles, holder) = {
-            let guard = self.sessions.lock().unwrap();
-            let inner = guard.get(id).ok_or(SessionError::UnknownSession(*id))?;
-            if inner.session.phase == SessionPhase::Released
-                || inner.session.phase == SessionPhase::Stopping
-            {
+        let (handles, holder, from_phase) = {
+            let mut guard = self.sessions.lock().unwrap();
+            let inner = guard.get_mut(id).ok_or(SessionError::UnknownSession(*id))?;
+            let from = inner.session.phase;
+            if from == SessionPhase::Released || from == SessionPhase::Stopping {
                 return Err(SessionError::InvalidTransition(format!(
-                    "stop 需要活动相位, 实际 {:?} (double-stop 防护)",
-                    inner.session.phase
+                    "stop 需要活动相位, 实际 {from:?} (double-stop 防护)"
                 )));
             }
+            if !from.can_transition_to(SessionPhase::Stopping) {
+                // 与 set_phase 同语义：非法迁移经 SessionFailed 上报后拒绝（锁外 emit）。
+                let reason = format!("非法相位迁移 {from:?} → Stopping");
+                drop(guard);
+                self.emit(RuntimeEvent::SessionFailed {
+                    session_id: id.0,
+                    reason: format!("{reason} (白名单拒绝)"),
+                });
+                return Err(SessionError::InvalidTransition(reason));
+            }
+            // 2026-12-10 复核（phase TOCTOU / 双 released）：检查与 Stopping 迁移
+            // 必须在同一临界区完成。原实现先放锁快照、再 set_phase——两个并发
+            // stop 都能通过检查，重复执行整条释放链并各发一次 released 事件。
+            inner.session.phase = SessionPhase::Stopping;
             // Alpha-1: 全句柄逆序停止（多输入句柄表; 兼容回退单 pipeline 字段）。
             let mut hs: Vec<PipelineHandle> =
                 inner.session.inputs.iter().map(|i| i.handle).collect();
@@ -884,9 +928,14 @@ impl SessionManager {
                     hs.push(h);
                 }
             }
-            (hs, inner.holder)
+            (hs, inner.holder, from)
         };
-        self.set_phase(id, SessionPhase::Stopping)?;
+        // 与 set_phase 的发射语义保持一致（Stopping 迁移已在上方原子完成）。
+        self.emit(RuntimeEvent::SessionStateChanged {
+            session_id: id.0,
+            from: format!("{from_phase:?}").to_lowercase(),
+            to: "stopping".into(),
+        });
 
         // A2-8-02-E: 停止序首步——**本 Session** 的执行资源经抽象 hook 收尾
         // （Program Stop→Tap Detach **先于** Input Stop; SessionManager 不
@@ -936,8 +985,12 @@ impl SessionManager {
         self.set_phase(id, SessionPhase::Released)?;
         {
             let mut guard = self.sessions.lock().unwrap();
-            let inner = guard.get_mut(id).expect("session registered");
-            Self::transition_state(&mut inner.session.state, SessionState::Released)?;
+            // 2026-12-10 复核（stop/close 竞态）：set_phase 放锁后并发 close 可移除
+            // 已 Released 的会话；此处不得 expect panic（会让工作线程崩溃+锁中毒）。
+            // 相位终态已达成，粗态迁移对已移除会话无观察面——幂等跳过。
+            if let Some(inner) = guard.get_mut(id) {
+                Self::transition_state(&mut inner.session.state, SessionState::Released)?;
+            }
         }
         self.emit(RuntimeEvent::SessionStateChanged {
             session_id: id.0,
@@ -2495,6 +2548,44 @@ mod tests {
     }
 
     #[test]
+    fn session_rt_01_concurrent_stop_is_exactly_once() {
+        // 2026-12-10 复核回归（phase TOCTOU / 双 released）：两个并发 stop 在旧实现里
+        // 都能先通过 Released/Stopping 检查（检查与迁移不在同一临界区），重复执行
+        // 整条释放链并各发一次 released。修复后相位检查+Stopping 迁移同锁完成，
+        // 恰一个成功、一个 double-stop 拒绝。
+        let devices = mock_devices();
+        let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let mgr = Arc::new(mock_manager(&devices, lm.clone()));
+        let sid = mgr.create(intent_for(&devices[0])).expect("create 应通过");
+        mgr.start(&sid).expect("start 应成功");
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let m = Arc::clone(&mgr);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                m.stop(&sid)
+            }));
+        }
+        let results: Vec<Result<(), SessionError>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("stop 线程不得 panic"))
+            .collect();
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let rejected = results
+            .iter()
+            .filter(|r| matches!(r, Err(SessionError::InvalidTransition(_))))
+            .count();
+        assert_eq!(ok, 1, "并发 stop 恰一个成功: {results:?}");
+        assert_eq!(rejected, 1, "另一个必须 double-stop 拒绝: {results:?}");
+        let s = mgr.status(&sid).expect("会话保留至 close");
+        assert_eq!(s.phase, SessionPhase::Released);
+        assert_zero_orphans(&mgr, &lm);
+    }
+
+    #[test]
     fn session_rt_01_rollback_on_instantiate_failure_leaves_zero_orphans() {
         let devices = mock_devices();
         let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
@@ -3067,7 +3158,9 @@ mod tests {
         let sid = mgr.create(intent_for(&devices[0])).expect("create 应通过");
         mgr.start(&sid).expect("start 应成功");
 
-        // 事件内消费: 真实事件流折叠 — start 后 Capturing + 活跃会话 1 (等价旧命令式)。
+        // 事件内消费: 真实事件流折叠 — 2026-12-10 复核（健康说谎）：start 成功
+        // 只到 Starting（管线已启动 ≠ 采到信号）；Capturing 必须等 SignalVerified。
+        // 旧断言"start 后 Capturing"正是无信号也报采集健康的来源。
         let drained = internal.drain();
         let fold = crate::health::reduce(
             &crate::health::HealthFold::bootstrap(crate::health::AgentState::Ready),
@@ -3075,10 +3168,19 @@ mod tests {
         );
         assert_eq!(
             fold.agent,
-            crate::health::AgentState::Capturing,
-            "start 后应等价旧 1233/1488 命令式 Capturing"
+            crate::health::AgentState::Starting,
+            "start 后只能是 Starting，等待 SignalVerified 实证"
         );
         assert_eq!(fold.active_sessions, 1);
+        // 首帧 + PTS 单调实证到达（a4）→ Capturing。
+        let folded_signal = crate::health::reduce(
+            &fold,
+            &[crate::events::RuntimeEvent::SignalVerified {
+                device_id: devices[0].device_id,
+                port_id: None,
+            }],
+        );
+        assert_eq!(folded_signal.agent, crate::health::AgentState::Capturing);
 
         // 外送侧独立可观测: kind_counts 精确计数 (identity_resolved = 意图设备数 1;
         // 无故障类事件 — has_critical=false)。

@@ -111,8 +111,10 @@ impl HealthFold {
 /// - `ResourceReservationExpired` → Degraded (资源面运维可见降级);
 /// - `SessionCreated` → active_sessions+1 (态不变);
 /// - `SessionStateChanged{to:"Released"}` → active_sessions-1; 归零且无更高级 pending → Ready (重置边);
-/// - `SessionStateChanged{to:"Running"}` / `SignalVerified` → Capturing 候选
-///   (SignalVerified 承载 selftest 无会话路径的 Capturing 派生);
+/// - `SessionStateChanged{to:"Running"}` → Starting 候选（2026-12-10 复核：
+///   管线启动 ≠ 采到有效信号；absence-of-evidence 不得派生 Capturing）;
+/// - `SignalVerified`（a4 首帧+PTS 单调实证）→ Capturing
+///   (承载 selftest 无会话路径的 Capturing 派生);
 /// - `LeaseGranted`/`ResourceAllocated`/`SourceMaterialized`/`IdentityResolved`/
 ///   `LoopbackVerified` → 观测记账, 不改主态;
 /// - 其余 `SessionStateChanged` (微相位) → 态不变; 未知 `HealthChanged.to` → 不偷改态。
@@ -156,7 +158,15 @@ pub fn reduce(state: &HealthFold, events: &[RuntimeEvent]) -> HealthFold {
                         fold.agent = AgentState::Ready;
                     }
                 }
-                "Running" | "running" => fold.elevate(AgentState::Capturing),
+                "Running" | "running" => {
+                    // 2026-12-10 复核（健康说谎）：Running 只证明管线已启动，不证明
+                    // 采到有效信号。只有 SignalVerified（首帧 + PTS 单调）才允许
+                    // Capturing；Running 从 Ready/Starting 进入 Starting，等待实证。
+                    // Degraded/ManualRequired/Capturing 不被下压。
+                    if matches!(fold.agent, AgentState::Ready | AgentState::Starting) {
+                        fold.agent = AgentState::Starting;
+                    }
+                }
                 _ => {}
             },
             RuntimeEvent::SignalVerified { .. } => {
@@ -311,6 +321,24 @@ mod tests {
         let out = reduce(&s, &[ev_session("Released")]);
         assert_eq!(out.active_sessions, 0);
         assert_eq!(out.agent, AgentState::Degraded);
+    }
+
+    #[test]
+    fn running_without_signal_is_starting_not_capturing() {
+        // 2026-12-10 复核（健康说谎）：Running 只证明管线启动，不证明采到信号。
+        // 无 SignalVerified 实证时必须 Starting，绝不 absence-of-evidence=Capturing。
+        let s = fold(AgentState::Ready, 0);
+        let out = reduce(&s, &[ev_session("Running")]);
+        assert_eq!(out.agent, AgentState::Starting);
+        // a4 首帧 + PTS 单调实证到达后才 Capturing。
+        let out2 = reduce(
+            &out,
+            &[RuntimeEvent::SignalVerified {
+                device_id: Uuid::nil(),
+                port_id: None,
+            }],
+        );
+        assert_eq!(out2.agent, AgentState::Capturing);
     }
 
     #[test]

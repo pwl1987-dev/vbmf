@@ -47,6 +47,11 @@ pub fn spawn_ingest_watchdog(
         let mut prev_video = 0u64;
         let mut prev_audio = 0u64;
         let mut tick = 0u64;
+        // 2026-12-10 复核（recover 失败静默死亡）：recover 返回 Err 后旧实例已拆、
+        // Bus 不再产生事件，原逻辑再无任何触发源 → 管线死亡直到进程重启且无告警。
+        // 置位后下一 tick 重新走 report_failure（预算递增→backoff→再 recover），
+        // 直到成功或 Escalate；Escalate 是人工处置态，停止自动重试防日志刷屏。
+        let mut recover_pending = false;
         // P0-7D-1.3: reducer 折叠上下文 — bootstrap = 当前实际态 (构造期/乐观写入是输入初值);
         // 环内命令式 agent_state 散写全部收敛为 drain internal → reduce → 写回。
         let mut health_fold = crate::health::HealthFold::bootstrap(*agent_state.lock().unwrap());
@@ -54,6 +59,14 @@ pub fn spawn_ingest_watchdog(
         let mut signal_latched = false;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(500));
+            // 2026-12-10 复核（单管线 watchdog 无停止机制）：stop 会注销 health 条目。
+            // 条目消失 = 会话已停止/管线已退役，本线程必须退出——否则每个已停会话
+            // 永久泄漏一个 500ms 轮询线程，并继续消费共享 intake 里同设备新会话的
+            // 故障事件（污染新会话的 supervisor 预算）。
+            if crate::pipeline_events::health_arc(&handle).is_none() {
+                tracing::info!(handle = %handle.0, "health 条目已注销 (stop)，ingest watchdog 退出");
+                break;
+            }
             // 真实 GStreamer bus 监控 (Error/EOS/StateChanged) —— Supervisor 闭环数据源 (#8).
             let events = ctrl.observe(&handle);
             let mut bus_events: u64 = 0;
@@ -76,7 +89,7 @@ pub fn spawn_ingest_watchdog(
                         == crate::pipeline::PtsMonotonicity::ValidMonotonic
                         && g.audio_pts_state == crate::pipeline::PtsMonotonicity::ValidMonotonic;
                     g.acceptance.c1_no_unexpected_eos = g.acceptance.c_unexpected_eos == 0;
-                    g.acceptance.c2_no_pipeline_error = g.last_error.is_none();
+                    g.acceptance.c2_no_pipeline_error = g.acceptance.c_pipeline_errors == 0;
                     g.acceptance.c3_no_repeated_reneg = g.acceptance.c_renegotiations == 0;
                     let v = g.video_frame_count;
                     let a = g.audio_frame_count;
@@ -166,7 +179,7 @@ pub fn spawn_ingest_watchdog(
             // RH-BUS-02 (review fix): Error/EOS 走上方 canonical ingest 路径, 由
             // fault_from_events（drained PipelineFault, exact device_uuid）触发——
             // raw Bus 事件谓词删除, 决策真路径唯一。
-            if has_error || fault_from_events {
+            if has_error || fault_from_events || recover_pending {
                 match sup
                     .lock()
                     .unwrap()
@@ -182,6 +195,8 @@ pub fn spawn_ingest_watchdog(
                                 from: "restarting".into(),
                                 to: "manual_required".into(),
                             });
+                            // 租约失效是人工处置态：停止自动重试（否则每 tick 重发事件）。
+                            recover_pending = false;
                             continue;
                         }
                         let backoff = sup.lock().unwrap().backoff(&device_uuid);
@@ -197,12 +212,20 @@ pub fn spawn_ingest_watchdog(
                                     .unwrap()
                                     .report_restart_completed(&device_uuid)
                                     .ok();
+                                recover_pending = false;
                                 tracing::warn!(handle = %handle.0, "MEDIA-RT-01 watchdog: recover 成功 (spawn 完成, 待 signal-verified 再清预算)");
                             }
-                            Err(e) => tracing::error!(error = %e, "recover 失败"),
+                            Err(e) => {
+                                // 重建失败：下 tick 继续 report_failure（预算/backoff/升级），
+                                // 否则本线程再无触发源，管线死亡被静默吞掉。
+                                recover_pending = true;
+                                tracing::error!(error = %e, "recover 失败 (下 tick 重试/升级)");
+                            }
                         }
                     }
                     Ok(supervisor::SupervisorAction::Escalate) => {
+                        // 人工处置态：停止自动重试（否则每 500ms 刷新 Escalate 日志）。
+                        recover_pending = false;
                         tracing::error!(handle = %handle.0, "MEDIA-RT-01 watchdog: Escalate (MANUAL_REQUIRED)");
                         // P0-7D: report_failure Escalate 路径已发 HealthChanged{manual_required},
                         // ManualRequired 由 reducer 派生 (原命令式直写删除)。
@@ -549,6 +572,12 @@ pub(crate) fn fold_bus_events_into_health(
         match e.kind {
             PipelineBusEventKind::Error => {
                 g.acceptance.c_pipeline_errors += 1;
+                // 2026-12-10 复核（健康说谎）：c2 曾只看 last_error，而 Bus 路径
+                // 从不写 last_error → Error 之后 c2 仍 true，帧计数继续增长时
+                // pass() 仍可成立、预算被清。错误事实必须落进健康面。
+                if g.last_error.is_none() {
+                    g.last_error = Some(e.detail.chars().take(240).collect());
+                }
                 fatal = true;
             }
             PipelineBusEventKind::Eos => {
@@ -587,7 +616,8 @@ pub(crate) fn fold_bus_events_into_health(
     // c1/c2 派生随本批计数即时刷新（单管线原下一 tick 才翻转——同源函数后
     // 两组 watchdog 同语义, 致命证据当 tick 即入 acceptance 面）。
     g.acceptance.c1_no_unexpected_eos = g.acceptance.c_unexpected_eos == 0;
-    g.acceptance.c2_no_pipeline_error = g.last_error.is_none();
+    // c2 以错误计数为准（与 c_pipeline_errors 同源，避免 last_error 漏写造成自相矛盾）。
+    g.acceptance.c2_no_pipeline_error = g.acceptance.c_pipeline_errors == 0;
     fatal
 }
 
@@ -1428,9 +1458,13 @@ mod rh_bus_02_tests {
         assert_eq!(h.acceptance.c_pipeline_errors, 1);
         assert_eq!(h.acceptance.c_unexpected_eos, 1);
         assert!(!h.acceptance.c1_no_unexpected_eos);
-        assert!(
-            h.acceptance.c2_no_pipeline_error,
-            "last_error 未设 ⇒ c2 保持"
+        // 2026-12-10 复核：Bus Error 必须让 c2 翻假（原测试锁定的"last_error 未设
+        // ⇒ c2 保持"正是健康谎报来源）。
+        assert!(!h.acceptance.c2_no_pipeline_error);
+        assert_eq!(
+            h.last_error.as_deref(),
+            Some("detail-3"),
+            "Bus Error detail 必须原样进入 last_error（错误事实不得只躺在计数里）"
         );
     }
 }
