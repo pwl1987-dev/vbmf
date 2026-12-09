@@ -22,7 +22,12 @@ use media_agent::watchdog::spawn_ingest_watchdog;
 use uuid::Uuid;
 
 fn main() {
-    tracing_subscriber::fmt::init();
+    // 3am-P0 日志基线：JSON 结构化 + RUST_LOG 可调级（默认 info）。
+    // 深层归因字段（session_id / per-pipeline dropped·clock_lost / frame-seq gap）
+    // 随 Wave 2/3 全局态改造一并落；此处先立结构化地基。
+    let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().json().with_env_filter(log_filter).init();
 
     // SE-01A (STANDALONE-ENTRY-01 S3): 优雅关闭信号安装——SIGTERM/SIGINT 有序
     // 停止（SessionManager 唯一 owner 逆序 drain），SIGHUP 捕获但无操作 warn
