@@ -1,0 +1,5 @@
+# Documentation gate runtime dependencies (CI only).
+# Exact pin + --no-deps in CI: the check_docs harness must be reproducible and
+# must not pull transitive packages at gate time. PyYAML is used only by the
+# Phase 0.6 harness validation; link/anchor/number modes stay dependency-free.
+PyYAML==6.0.2

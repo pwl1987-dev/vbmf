@@ -1,0 +1,41 @@
+name: doc consistency
+
+# Full documentation consistency gate: links + anchors + numeric vocabulary +
+# Phase 0.6 canonical FI set + G-DOC-READY harness validation.
+#
+# This workflow is NOT a required context today. The required-context path uses
+# only the zero-dependency subset inside `v3-harness-tooling` (links + numbers);
+# this lane adds the PyYAML-dependent Phase 0.6 checks. Required-ization is an
+# owner branch-protection decision, not something this workflow changes.
+#
+# Dependency reproducibility: requirements-docs.txt pins PyYAML exactly and the
+# job installs with --no-deps into a fresh venv (no ambient/transitive drift).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doc-consistency-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  doc-consistency:
+    name: doc-consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: doc gate script regression tests (zero dependency)
+        run: python3 scripts/test_check_docs.py
+      - name: Install pinned doc-gate dependency
+        run: |
+          python3 -m venv .doc-venv
+          .doc-venv/bin/python -m pip install --quiet --disable-pip-version-check \
+            --no-deps -r requirements-docs.txt
+      - name: Full documentation gate
+        run: .doc-venv/bin/python scripts/check_docs.py
