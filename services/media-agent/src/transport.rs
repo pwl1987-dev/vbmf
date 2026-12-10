@@ -1129,6 +1129,10 @@ mod tests {
             pipelines.len(),
             "both backends count as distinct active pipelines"
         );
+        crate::pipeline_events::HEALTH_ARCS
+            .lock()
+            .unwrap()
+            .remove(&crate::pipeline::PipelineHandle(handle));
     }
 
     // ── v0.2 Control Plane Expansion（R60 裁决①③）──────────────────────────

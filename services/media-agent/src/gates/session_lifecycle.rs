@@ -50,6 +50,13 @@ pub fn run(
     event_intake: &Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
 ) {
     if std::env::var("VBMF_SESSION_LIFECYCLE").is_ok() {
+        // W2-EVENT-01: watchdogs no longer write agent_state; the gate must run
+        // the same single global reducer as production, otherwise E2 stays at
+        // bootstrap Starting and the hardware gate false-fails.
+        let _agent_state_reducer = crate::agent_health::spawn_agent_state_reducer(
+            event_intake.clone(),
+            agent_state.clone(),
+        );
         let first_id = devices
             .first()
             .map(|d| d.device_id.to_string())

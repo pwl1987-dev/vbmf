@@ -34,7 +34,8 @@
 //! 只读访问, 不新增生产消费者。
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use crate::custody::{observations_from_events, CustodyObservations};
@@ -49,7 +50,18 @@ use uuid::Uuid;
 struct Subscriber {
     all: bool,
     device: Option<Uuid>,
-    tx: Sender<RuntimeEvent>,
+    tx: SyncSender<RuntimeEvent>,
+}
+
+/// Bounded per-subscriber queue: a permanently stuck consumer must not grow
+/// memory without limit. Drops are counted (and logged at powers of two), never
+/// silently pretended as delivered.
+const SUBSCRIBER_QUEUE_CAPACITY: usize = 4096;
+static SUBSCRIBER_EVENT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Total events dropped because a subscriber queue stayed full.
+pub fn subscriber_event_drops() -> u64 {
+    SUBSCRIBER_EVENT_DROPS.load(Ordering::Relaxed)
 }
 
 /// One subscription queue. The guard performs deterministic unsubscribe; a
@@ -117,9 +129,16 @@ impl Subscriber {
         if self.all {
             return true;
         }
-        match (&self.device, event_device(ev)) {
-            (Some(scope), Some(device)) => *scope == device,
-            _ => false,
+        // Preserve the supervisor's historical unattributed-fault fallback:
+        // nil-identity PipelineFault/HardwareFault has no owner and may match
+        // any device-scoped watchdog (fault_trigger_from_events does the same).
+        match ev {
+            RuntimeEvent::PipelineFault { pipeline, .. } if *pipeline == Uuid::nil() => true,
+            RuntimeEvent::HardwareFault { device_id, .. } if *device_id == Uuid::nil() => true,
+            _ => match (&self.device, event_device(ev)) {
+                (Some(scope), Some(device)) => *scope == device,
+                _ => false,
+            },
         }
     }
 }
@@ -159,7 +178,7 @@ impl InternalEventIntake {
     }
 
     fn subscribe(&mut self, all: bool, device: Option<Uuid>) -> EventSubscription {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(SUBSCRIBER_QUEUE_CAPACITY);
         let id = self.next_subscriber;
         self.next_subscriber = self.next_subscriber.wrapping_add(1);
         self.subscribers.insert(id, Subscriber { all, device, tx });
@@ -186,9 +205,25 @@ impl InternalEventIntake {
         let mut dead = Vec::new();
         for (id, subscriber) in &self.subscribers {
             for ev in drained {
-                if subscriber.matches(ev) && subscriber.tx.send(ev.clone()).is_err() {
-                    dead.push(*id);
-                    break;
+                if !subscriber.matches(ev) {
+                    continue;
+                }
+                match subscriber.tx.try_send(ev.clone()) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(_)) => {
+                        let dropped = SUBSCRIBER_EVENT_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if dropped.is_power_of_two() {
+                            tracing::error!(
+                                subscriber = *id,
+                                dropped,
+                                "event subscriber queue full; event dropped (consumer stalled)"
+                            );
+                        }
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        dead.push(*id);
+                        break;
+                    }
                 }
             }
         }
@@ -434,6 +469,31 @@ mod tests {
         // device subscription, and a second drain is empty (no replay).
         assert!(sub_a.drain().is_empty());
         assert!(intake.lock().unwrap().consume().is_empty());
+    }
+
+    #[test]
+    fn event_routing_03_nil_identity_fault_reaches_device_scopes() {
+        let log = Arc::new(RuntimeEventLog::new());
+        let intake = Arc::new(Mutex::new(InternalEventIntake::new(log.clone())));
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let sub_a = intake.lock().unwrap().subscribe_device(a);
+        let sub_b = intake.lock().unwrap().subscribe_device(b);
+        log.push(RuntimeEvent::PipelineFault {
+            pipeline: Uuid::nil(),
+            summary: "unattributed upstream fault".into(),
+            retryable: true,
+        });
+        log.push(RuntimeEvent::SessionCreated {
+            session_id: Uuid::new_v4(),
+        });
+        let _ = intake.lock().unwrap().consume();
+        assert_eq!(
+            sub_a.drain().len(),
+            1,
+            "nil fault preserves the supervisor's unattributed fallback"
+        );
+        assert_eq!(sub_b.drain().len(), 1);
     }
 
     #[test]
