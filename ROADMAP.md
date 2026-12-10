@@ -91,7 +91,7 @@ V1.0       完整 IP 播控                   📋
   - 验证：Capability Contract、GOP/IDR、PTS/DTS、timebase、SPS/PPS、audio continuity
 - **Reference A2**（SDI 主备走 FRAME/MASTER）：SDI-A/B → Normalize → Encode → FRAME/MASTER → SRS → HLS
 - **Reference B**（异构源 + 图文 + 多 Master）：SDI + SRT + Composition + Audio Mixer → MASTER_SWITCH → Program Master → SRS
-- **10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~07)**：
+- **10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~09)**：
   - FI-01A：Primary SDI 冻结 5s → SOURCE → FAILOVER to Backup
   - FI-01B：Backup SDI 缺失/异常 → SOURCE → READY_TO_TAKE 门禁
   - FI-02：音频静音 8s → PIPELINE → RESTART audio node
@@ -152,7 +152,7 @@ X1-X6 横切能力的实施：
 
 - [ ] 15 wireframe（10 operator + 5 product）+ 0.5D 新表面对应页面端到端验证
 - [ ] Reference A1/A2/B 真实可跑
-- [ ] 10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~07) 全部覆盖
+- [ ] 10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~09) 全部覆盖
 
 ## Phase 4 — Web 控制台 📋
 

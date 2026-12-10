@@ -323,6 +323,8 @@ PHASE06_COVERAGE_REQUIRED = {
     "FI-05": "FI",
     "FI-06": "FI",
     "FI-07": "FI",
+    "FI-08": "FI",
+    "FI-09": "FI",
     "HA-01": "HA",
     "HA-02": "HA",
     "HA-03": "HA",
@@ -483,8 +485,9 @@ def main():
     if mode in ("all", "numbers"):
         errors += check_numbers()
         errors += check_nav_domain_counts()
-    if mode in ("all", "phase06"):
+    if mode in ("all", "phase06", "fi-ids"):
         errors += check_phase06_fi_ids()
+    if mode in ("all", "phase06"):
         errors += check_phase06_harness()
 
     if mode in ("all", "phase06") and not errors:

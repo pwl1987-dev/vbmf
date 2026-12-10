@@ -95,7 +95,7 @@ V0.2 已完成 22 轮 review，状态为 **LOCK FINAL**：
 | 🔥 高 | Phase 0.5 wireframe 润色 | 打开 `docs/phase-0.5/operator/*.html`（10 张）与 `docs/phase-0.5/product/*.html`（5 张）改进 |
 | 🔥 高 | Phase 0.6 Reference A1 | PACKET_SWITCH 基础能力，需实际部署验证 |
 | 🔥 高 | Phase 0.6 Reference A2 | SDI 主备走 FRAME/MASTER |
-| 🟡 中 | Phase 0.6 10 Fault Injection (FI-01A/B/02~09) | FI-01A SDI 冻结 / FI-01B Backup / FI-02 音频静音 / FI-03 FFmpeg 崩溃 / FI-04 Clock Drift / FI-05 HLS 切片失败 / FI-06 MASTER Join / FI-07 RECORDING |
+| 🟡 中 | Phase 0.6 10 Fault Injection (FI-01A/B/02~09) | FI-01A SDI 冻结 / FI-01B Backup / FI-02 音频静音 / FI-03 FFmpeg 崩溃 / FI-04 Clock Drift / FI-05 HLS 切片失败 / FI-06 MASTER Join / FI-07 RECORDING / FI-08 GStreamer ingest 崩溃 / FI-09 Media Agent 重启 |
 | 🟡 中 | Phase 0.6 7 Health Invariants tests | 转为 executable test cases |
 | 🟢 低 | 翻译（中 ↔ 英） | 文档 + wireframe label |
 | 🟢 低 | docs/assets/ 中的图 | 架构图 |

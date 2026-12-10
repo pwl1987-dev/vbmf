@@ -1,7 +1,7 @@
 # Phase 0.6 — Executable Acceptance Specification 可执行验收规范
 
 > **状态**：📋 计划中 (前置: Phase 0.5 = UX BASELINE LOCK FINAL)
-> **范围**：Reference A1/A2/B + 10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~07) + 7 Health Invariants tests
+> **范围**：Reference A1/A2/B + 10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~09) + 7 Health Invariants tests
 > **目的**：在 V0.2 架构基线上做**真实部署 / 真实故障注入**，把 22 轮 review 锁定的 7 Health Invariants / 10 FI (FI-01A/B/02~09) / 3 Switch Mode 全部转成可执行测试。
 
 ## 0. V0.2 语义对齐 (Phase 0.5C 锁定)
@@ -41,7 +41,7 @@ Phase 0.6 References ─┘
         ↓  scripts/check_docs.py phase06  (三子门禁: STRUCTURE + COVERAGE + EXECUTOR)
   G-DOC-READY   ← [STRUCTURE]✓ [COVERAGE]✓ [EXECUTOR]✓ 三者全绿 (仅表示 "规范已完整建模且骨架可连通")
         ↓  注意: G-DOC-READY ≠ "Runtime 真实执行 PASS" (runner 当前为 HARNESS_READY 三态)
-  G-RUNTIME  (A1 → A2 → B → FI-01A/B/02~07 → HA-01~07, 先 Runtime 再 UI)
+  G-RUNTIME  (A1 → A2 → B → FI-01A/B/02~09 → HA-01~07, 先 Runtime 再 UI)
         ↓
   G-UIUX  (UI-E2E-01~04 + TAKE revision 验证)
         ↓
@@ -49,7 +49,7 @@ Phase 0.6 References ─┘
 
 > **G-DOC-READY 原则 (FLOW-01)**: 不能出现 "测试跑了 20 次才发现 Evidence/Test ID/Fixture ID/Pass Rule 不统一"。
 > 先把 Harness 结构 + 引用闭环 + 规范全覆盖冻结 (check_docs.py phase06 全绿), 再开始实体测试。
-> **G-DOC-READY 三子门禁 (FLOW-02)**: STRUCTURE=引用文件存在; COVERAGE=规范条目族全落地 (HA-01~07/UI-E2E-01~04/AC-03B+AC-03B-2+AC-03B-2-6/A1/A2/B/FI-01A/B/02~07);
+> **G-DOC-READY 三子门禁 (FLOW-02)**: STRUCTURE=引用文件存在; COVERAGE=规范条目族全落地 (HA-01~07/UI-E2E-01~04/AC-03B+AC-03B-2+AC-03B-2-6/A1/A2/B/FI-01A/B/02~09);
 > EXECUTOR=runner 真实化 (evaluate_pass_rule + HARNESS_READY/PASS 三态, 不再 "文件存在即 PASS")。
 
 ## Harness Layout (G-DOC 落地, GDOC-02)
@@ -60,7 +60,7 @@ docs/phase-0.6/
 ├── SCHEMA.md            # Test Case YAML SoT
 ├── ACCEPTANCE_REPORT.md # Gate 结果 + 覆盖矩阵
 ├── tests/               # 24 Test Cases: AC-01-001 / A2-001 / B-001 / AC-03B-001 / AC-03B-2-001 / AC-03B-2-6-001
-│                        #   FI-01A/B-001, FI-02~07-001 / HA-01~07-001 / UI-E2E-01~04-001
+│                        #   FI-01A/B-001, FI-02~09-001 / HA-01~07-001 / UI-E2E-01~04-001
 ├── fixtures/            # F-A1-PASS / F-FI-01A-SDI-FREEZE / F-FI-06-MASTER-JOIN / F-FI-07-RECORDING / F-AC03B2-* / F-HA-0X-* / F-UI-* ...
 ├── env/                 # ENV-LAB-01.yaml (真实地址 <LAB_HOST> 占位, 私有 manifest)
 ├── runners/             # run_reference_a1.py / run_fi_matrix.py / run_ui_e2e.py
@@ -231,7 +231,7 @@ Audio Mixer / Loudness / Delay ─────┘
 - [ ] Variant Scope Composition 仅作用于目标 Variant（e.g. 平台水印只出现在 Variant A、区域版权贴片只出现在 Variant B）
 - [ ] Acceptance: 共享 Logo 在所有 Variant 一致；平台水印仅目标 Variant 出现（**禁止**把 Composition 全部提前到 Program Master）
 
-### 10 Fault Injection 故障注入 (FI-01A/B/02~07, 0.5F.19 补 FI-06 MASTER / FI-07 RECORDING; 0.6 启动前 Doc Patch 统一 5→7→8 / 10 FI canonicalization)
+### 10 Fault Injection 故障注入 (FI-01A/B/02~09, 0.5F.19 补 FI-06 MASTER / FI-07 RECORDING / FI-08 GStreamer ingest 崩溃 / FI-09 Media Agent 重启; 0.6 启动前 Doc Patch 统一 5→7→8; 2026-11-27 补 FI-08/09 ⇒ 10 FI canonicalization)
 
 | # | 故障 | Failure Domain | 期望恢复 | 期望 Channel Health |
 |---|---|---|---|---|
@@ -598,13 +598,13 @@ Auto Rollback → Original Effective Restored (Runtime Revision N 不变)
 - **Reference A1**：1 周（PACKET 基础，无硬件依赖）
 - **Reference A2**：1 周（需 BMD 硬件）
 - **Reference B**：2 周（复杂链路）
-- **10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~07)**：1 周
+- **10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~09)**：1 周
 - **24h 稳定性**：1 周
 
 ## 验收产出
 
 - 24h 稳定运行的 Reference A1/A2/B
-- 10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~07) 全部通过
+- 10 Fault Injection / Failure-Domain Tests (FI-01A/B/02~09) 全部通过
 - 7 Health Invariants test 全部通过
 - 报告：`docs/phase-0.6/ACCEPTANCE_REPORT.md`
 - 视频 / 截图证据：`docs/phase-0.6/evidence/`

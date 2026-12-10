@@ -35,10 +35,11 @@ jobs:
       # a required context; links/anchors/numbers must block merges without
       # relying on pip/PyYAML. The PyYAML-dependent Phase 0.6 FI/G-DOC-READY
       # checks stay in the non-required doc-consistency lane.
-      - name: doc consistency gate (links + anchors + numbers)
+      - name: doc consistency gate (links + anchors + numbers + FI ids)
         run: |
           python3 scripts/check_docs.py links
           python3 scripts/check_docs.py numbers
+          python3 scripts/check_docs.py fi-ids
       # Desktop Video 运行时版本降级守卫的行为级测试: 纯 fixture + 桩 cargo,
       # 不需要 BMD 真机 (CI 无 DeckLink runtime), 但守住「守卫必须 fail-closed」。
       - name: decklink runtime guard tests
