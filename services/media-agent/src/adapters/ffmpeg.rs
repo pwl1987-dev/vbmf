@@ -754,8 +754,11 @@ impl FFmpegBackend {
             .as_ref()
             .expect("spawner initialized")
             .spawn(command);
-        if result.is_err() {
-            // Drop a dead spawner (joins the worker); next start retries.
+        if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+            // Only a broken spawner channel proves the worker is gone. A
+            // Command::spawn error (ENOENT/EMFILE/pre_exec failure) leaves the
+            // spawner healthy; dropping it would kill every live child through
+            // the spawner thread's PDEATHSIG.
             *spawner = None;
         }
         result
@@ -1819,6 +1822,38 @@ mod tests {
             0,
             "stop removes the per-handle registry entry"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_rt_01_spawn_failure_does_not_kill_other_live_children() {
+        // A failed Command::spawn (missing binary) must not drop the healthy
+        // ProcessSpawner: dropping it exits the parent thread and SIGKILLs every
+        // live FFmpeg child through PDEATHSIG.
+        let link = std::env::temp_dir().join(format!(
+            "vbmf-ffmpeg-spawn-isolation-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        symlink("/bin/sleep", &link).expect("create symlink");
+        let backend = FFmpegBackend::with_test_command(&link, &["1000"]);
+        let h1 = backend.instantiate(&PipelinePlan::self_test()).unwrap();
+        backend.start(&h1).unwrap();
+        let pid1 = backend.child_pid(&h1).expect("first child");
+        std::fs::remove_file(&link).expect("remove binary before second start");
+
+        let h2 = backend.instantiate(&PipelinePlan::self_test()).unwrap();
+        assert!(matches!(
+            backend.start(&h2),
+            Err(PipelineError::StartFailed(_))
+        ));
+        assert!(
+            backend.observe(&h1).is_empty(),
+            "unrelated live child was killed by a failed spawn"
+        );
+        assert_eq!(backend.child_pid(&h1), Some(pid1));
+        backend.stop(&h1).expect("stop first child");
+        backend.stop(&h2).expect("clean failed-start instance");
     }
 
     #[test]
