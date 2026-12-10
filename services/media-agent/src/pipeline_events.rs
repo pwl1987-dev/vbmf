@@ -39,6 +39,31 @@ pub fn read_health(handle: &PipelineHandle) -> Option<PipelineHealth> {
     health_arc(handle).map(|h| h.lock().unwrap().clone())
 }
 
+/// P1-6: 记录本管线一次 Bus channel 溢出丢弃。只在溢出路径调用（低频）；
+/// 先 clone 健康弧释放全局锁，再短暂持有 per-pipeline 锁（禁止嵌套全局锁）。
+#[allow(dead_code)]
+pub(crate) fn note_dropped_bus_event(handle: &PipelineHandle) {
+    if let Some(arc) = health_arc(handle) {
+        if let Ok(mut health) = arc.lock() {
+            health.dropped_bus_events = health.dropped_bus_events.saturating_add(1);
+        }
+    }
+}
+
+/// P1-6: `/health` 的 per-pipeline 观测快照。先在全球 registry 锁内 clone
+/// 每条弧，再逐条锁取快照——不把 per-pipeline 锁竞争带回全局锁。
+pub(crate) fn per_pipeline_health() -> Vec<(PipelineHandle, PipelineHealth)> {
+    let arcs: Vec<(PipelineHandle, Arc<Mutex<PipelineHealth>>)> = HEALTH_ARCS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(handle, arc)| (*handle, arc.clone()))
+        .collect();
+    arcs.into_iter()
+        .filter_map(|(handle, arc)| arc.lock().ok().map(|health| (handle, health.clone())))
+        .collect()
+}
+
 /// GStreamer Bus 事件严重度 (喂 Supervisor 决策时判优先级).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BusSeverity {
@@ -372,5 +397,30 @@ mod e4_anatomy_unit_tests {
         ] {
             assert_eq!(network_exit_class_from_detail(junk), None, "{junk:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod p1_6_health_attribution_tests {
+    use super::*;
+
+    #[test]
+    fn dropped_bus_event_is_attributed_per_pipeline() {
+        let handle = PipelineHandle(9_100_000 + std::process::id() as u64);
+        HEALTH_ARCS
+            .lock()
+            .unwrap()
+            .insert(handle, Arc::new(Mutex::new(PipelineHealth::default())));
+        note_dropped_bus_event(&handle);
+        note_dropped_bus_event(&handle);
+        assert_eq!(
+            read_health(&handle).expect("registered").dropped_bus_events,
+            2
+        );
+        let snapshot = per_pipeline_health();
+        assert!(snapshot
+            .iter()
+            .any(|(h, health)| *h == handle && health.dropped_bus_events == 2));
+        HEALTH_ARCS.lock().unwrap().remove(&handle);
     }
 }
