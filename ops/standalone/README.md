@@ -38,7 +38,7 @@
 | `version_tag` | `<version>-<short-sha>`（安装目录名） |
 | `git_commit_sha` | archive embedded **full 40-hex commit SHA**（`git get-tar-commit-id` 读取；SE-01B-FIX 起 fail-closed 必有） |
 | `archive_sha256` / `media_agent_sha256` / `media_agent_gates_sha256` | archive / 两个 binary 的 sha256 |
-| `features` / `ci_run_id` | 构建 feature 集 / 来源 CI run |
+| `features` / `gates_features` / `ci_run_id` | production feature 集 / gates bin feature 集（`features,gates`）/ 来源 CI run |
 | `var_lib_path` / `var_lib_owner_mode` | S7 预留目录属主记录（如 `root:root 755`） |
 | `installed_at_utc` | 安装时间 |
 

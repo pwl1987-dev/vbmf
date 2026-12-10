@@ -48,6 +48,7 @@ pub mod events; // 0.6D: RuntimeEvent canonical 事件契约 + 归一化映射 +
 pub mod fixture; // HW-PORT-01 / MEDIA-RT-01 复用的 BMD-SDI-LOOPBACK Fixture (host-specific 证据)
 #[cfg(feature = "ffmpeg-backend")]
 pub mod frame_progress; // P1-5c: vendor-neutral per-pipeline FFmpeg frame-progress registry
+#[cfg(feature = "gates")]
 pub mod gates; // A2-0: 真机验收入口族（gates/ 模块族; 入口归 media-agent-gates bin）
 pub mod graph_intent;
 pub mod health;

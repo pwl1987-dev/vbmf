@@ -731,7 +731,7 @@ impl GStreamerSwitchAdapter {
     /// 编排 install→switch 间隙（fence 已 Armed、timeline 已 install、
     /// executed=false）——真机自然命中 ~0.1%/switch（cycle 908 首证）,
     /// 本接缝把概率事件变成确定性事实。
-    #[cfg(any(test, feature = "bmd-provider"))]
+    #[cfg(feature = "gates")]
     pub(crate) fn inject_pre_executed_segment(
         &self,
         graph: &PipelineHandle,

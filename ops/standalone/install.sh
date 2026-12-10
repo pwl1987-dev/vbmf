@@ -77,7 +77,10 @@ ARCHIVE_SHA=$(sha256sum "$ARCHIVE" | awk '{print $1}')
 tar xzf "$ARCHIVE" -C "$STAGING"
 cd "$STAGING/services/media-agent"
 export PATH="$HOME/.cargo/bin:$PATH"
-DECKLINK_SDK_INCLUDE="$SDK_INCLUDE" cargo build --release --features "$FEATURES" --bins
+DECKLINK_SDK_INCLUDE="$SDK_INCLUDE" cargo build --release --features "$FEATURES" --bin media-agent
+# W0-CODE-04: gates 是独立 feature（生产 lib 不编译验收代码）；gates bin 单独构建。
+GATES_FEATURES="${FEATURES:+$FEATURES,}gates"
+DECKLINK_SDK_INCLUDE="$SDK_INCLUDE" cargo build --release --features "$GATES_FEATURES" --bin media-agent-gates
 mkdir -p "$STAGING/bin"
 cp target/release/media-agent target/release/media-agent-gates "$STAGING/bin/"
 BIN_SHA=$(sha256sum "$STAGING/bin/media-agent" | awk '{print $1}')
@@ -100,6 +103,7 @@ cat > "$STAGING/install-manifest.json" <<EOF
   "media_agent_sha256": "$BIN_SHA",
   "media_agent_gates_sha256": "$GATES_SHA",
   "features": "$FEATURES",
+  "gates_features": "$GATES_FEATURES",
   "ci_run_id": "$CI_RUN_ID",
   "var_lib_path": "$VAR_LIB_DIR",
   "var_lib_owner_mode": "$VAR_LIB_STAT",

@@ -19,6 +19,9 @@ path = "src/bin/media-agent.rs"
 [[bin]]
 name = "media-agent-gates"
 path = "src/bin/gates.rs"
+# A2-0 / W0-CODE-04: acceptance tooling is not part of the production lib.
+# The gates module (and this bin) only compile when explicitly requested.
+required-features = ["gates"]
 
 [dependencies]
 # IPC/transport to Node Fastify (JSON-RPC or gRPC — shape TBD in §14 contract)
@@ -76,6 +79,9 @@ libc = "0.2"
 [features]
 default = []
 simulation = []
+# 真机验收/诊断入口族（gates/ + media-agent-gates bin）。生产 lib/bin 不启用，
+# 避免验收代码进入生产编译面；CI 单独覆盖 gates × backend 组合。
+gates = []
 # 规范名 (C1 Phase 0.6):
 bmd-provider = ["dep:bindgen"]
 gstreamer-backend = ["dep:gstreamer", "dep:gstreamer-app", "dep:glib"]

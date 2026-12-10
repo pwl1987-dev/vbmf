@@ -19,8 +19,8 @@
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
 - 本轮 owner 指令（2026-12-10）：生产就绪整改 + 架构精简 + 技术债治理 + 可靠性验证；单 Writer；
   `main` 唯一开发主线；禁止 force push / 历史重写 / 新建临时开发分支。
-- 当前 Work Packet：`W0-CODE-04`（`gates` 出运行时 + CI 组合覆盖）；`W0-AUTHORITY-01`、`W0-CODE-01..03` 已完成。
-  随后 `W0-AUDIT-01`（LeaseManager 证据审计）、`W1-AUDIT-01`（Principal Engineer 审计）。
+- 当前 Work Packet：`W0-AUDIT-01`（LeaseManager 证据审计，不折叠）；`W0-AUTHORITY-01`、`W0-CODE-01..04` 已完成。
+  随后 `W1-AUDIT-01`（Principal Engineer 审计）。
 - RD-01A 功能实现不在本轮队列；改 frozen Contract 须 assigned packet + owner/协调者审查。
 - 不自行宣称 COMPLETE / stability verified；BMD 证据必须绑定 exact commit / binary / Desktop Video / kernel。
 
@@ -33,14 +33,14 @@
 | 2026-12-10 | GitHub CI @ `c9f84dc` | 9/9 check runs success：rust-format / rust-test-matrix / rust-clippy / hardware-test-compile / architecture-portability / gstreamer-build / session-lifecycle / v3-harness-tooling / control-plane |
 | 2026-12-10 | `W0-CODE-01` 折叠 `PipelineController` | 删除单实现 trait；`prepare/start/recover` 改为 `GStreamerPipelineController` 固有方法；BMD check：default/mock/simulation/ffmpeg/bmd+ffmpeg/bmd+gstreamer 全 PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS |
 | 2026-12-10 | `W0-CODE-02` 删除 `RuntimeEventMapper` | 归一化改为 `events::map_upstream` / `map_upstream_for_device` 自由函数；supervisor 与单测同步；BMD 全组合 check PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS |
-| 2026-12-10 | `W0-CODE-03` 诊断注入精简 + gstreamer 测试车道修复 | `DiagnosticFaultInjection` trait 删除 → controller inherent `inject_runtime_stall` + registry 中性闭包；补 `SessionInput.source_ref` 测试初始化（gstreamer test target 此前不可编译）；GStreamer 后端新增 canonical SelfTest lavfi 源；`paired_failure_compensated_rollback` 改为有界等待 active-pad 下一缓冲生效（8/8 稳定）。BMD：diagnostic 3/3、arch backend 1/1、src_props 8/8、**gstreamer lib 415/415 PASS**；mock 570 / ffmpeg 401（2 ignored）PASS；clippy mock/ffmpeg/bmd+gstreamer `-D warnings` PASS；fmt PASS |
+| 2026-12-10 | `W0-CODE-04` gates 出生产编译面 | `gates = []` feature + `required-features`；`pub mod gates` 仅 feature 编译；生产 bin 的硬件注册表打印要求 `hardware-test,gates`；`install.sh` 分离构建 media-agent（无 gates）与 media-agent-gates（`features,gates`），manifest 增 `gates_features`。BMD：gates × neutral/simulation/mock/ffmpeg/hardware-test/bmd+gstreamer 全 PASS；gates test 360/360；clippy gates/prod PASS；生产 bmd+gstreamer 构建 0 warning；gstreamer lib（无 gates）403/403；mock 570 / ffmpeg 401。CI：rust-test-matrix 增 gates 组合 build/test，clippy 增 gates，hardware-test 与 gstreamer job 各增 gates bin build |
 | 2026-11-27 | PR-STAB-01 v3 ladder 三档 PASS（历史绑定） | 2h / 8h / 24h 全 PASS；绑定 Runtime `8b68f7b4` / binary `c569aca7` / Desktop Video `16.5a1` / kernel `7.0.0-44-generic`。**仅对该四元组成立，当前 main 已失效** |
 | 2026-11-27 | WCO-01 operator UI 落 main | `4188981`（PR-STAB 账本）/ `51359bf`（WCO-01A/B/C） |
 | 2026-12-10 | 旧 M0 文档工作保全 | PR #116 `feat/m0-doc-gate-required-context`（tip `c3e59d5`）与本地 stash 双份保全；未合并、未修改、未关闭 |
 
 ## 3. Current Task
 
-**`W0-CODE-04` — `gates` feature-gating + CI 组合覆盖（进行中）。**
+**`W0-AUDIT-01` — LeaseManager owner/并发/进程死亡/重试语义证据审计（进行中）。**
 
 已完成：
 - `W0-AUTHORITY-01`：本地/远端/GitHub live `main` 对账；STATE 561KB→14KB；`current-work.yaml` 退役；
@@ -57,8 +57,11 @@
   BMD 全组合 check PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS。
 
 剩余：
-- `W0-CODE-04`：`gates` feature-gating + `required-features` + CI 全组合覆盖；`ops/standalone/install.sh`
-  分离构建 media-agent（无 gates）与 media-agent-gates（`features,gates`）。
+- `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；
+  结论前**不折叠**。已见候选：`is_expired` 对超大 TTL 的 `checked_add_signed` 溢出回落
+  `Utc::now()`（fail-open 边缘）、FFmpeg 子进程无 PDEATHSIG（systemd KillMode=control-group
+  兜底，非 systemd 启动时有孤儿风险）。
+- `W1-AUDIT-01`：Principal Engineer 独立审计（含 Starting 窗口、证据可靠性、Health/Watchdog 重复编排）。
 
 **验收**：无行为变化；focused + 全量测试；BMD check/clippy；exact-HEAD CI；每包独立回滚。
 
@@ -66,14 +69,12 @@
 
 按队列顺序，一次一个 Work Packet、独立提交、独立 CI、可独立回滚：
 
-1. `W0-CODE-03`：精简 `DiagnosticFaultInjection`（保留完整注入能力；改为中性闭包注入面或 inherent method）。
-2. `W0-CODE-04`：`gates` feature-gating + `required-features` + CI 覆盖所有受支持编译组合。
-3. `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；**证据不足不折叠**。
-4. `W1-AUDIT-01`：Principal Engineer 独立审计（含 FFmpeg 孤儿进程、Starting 窗口、HLS/证据可靠性）。
+1. `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；**证据不足不折叠**。
+2. `W1-AUDIT-01`：Principal Engineer 独立审计（含 FFmpeg 孤儿进程、Starting 窗口、HLS/证据可靠性）。
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `3f9b45a`（`W0-CODE-02`）；上一个包 `0cb4014`；
+- 写入时 live `main` = `53e9a48`（`W0-CODE-03`）；上一个包 `3f9b45a`；
   上一个代码锚点 `c9f84dcb1859ae4d06631fd3ff1b2f50a1f2bcc9`
   （本地 `main` = `origin/main` = GitHub live main；37 commits after `8b68f7b4`，其中 15 个触及 `services/media-agent`）。
 - 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
@@ -148,7 +149,8 @@
 - ~~GStreamer lib test target 不可编译~~ — **CLEARED（2026-12-10）**：补 `SessionInput.source_ref` 测试初始化 +
   GStreamer SelfTest lavfi 源后，BMD `cargo test --lib --features bmd,gstreamer` **415/415 PASS**；
   CI `gstreamer-build` 已新增 test step（SelfTest，不触 DeckLink）。
-- **gates 编译组合**：`gates` feature 与各 backend 组合的 CI 覆盖（W0-CODE-04 落地后清零）。
+- ~~gates 编译组合~~ — **CLEARED（2026-12-10，W0-CODE-04）**：`gates` feature + `required-features`；
+  BMD 覆盖 neutral/simulation/mock/ffmpeg/hardware-test/bmd+gstreamer；CI 已加组合 build/test/clippy。
 
 ## 10. Task Queue
 
@@ -158,8 +160,8 @@
 | 2 | `W0-CODE-01` 折叠 `PipelineController` | DONE | BMD 全组合 check/test/clippy PASS |
 | 3 | `W0-CODE-02` `RuntimeEventMapper` → 自由函数 | DONE | BMD 全组合 check/test/clippy PASS |
 | 4 | `W0-CODE-03` 精简 `DiagnosticFaultInjection` + 修复 gstreamer 测试车道 | DONE | diagnostic 3/3、mock 570、ffmpeg 401、clippy 三组合 PASS |
-| 5 | `W0-CODE-04` gates feature-gating + CI | IN PROGRESS | 生产 lib 不编译 gates；CI 覆盖组合 |
-| 6 | `W0-AUDIT-01` LeaseManager 证据审计 | PENDING | 证据报告；结论前不折叠 |
+| 5 | `W0-CODE-04` gates feature-gating + CI | DONE | BMD 全组合 + gates test 360/360 + CI 步骤落地 |
+| 6 | `W0-AUDIT-01` LeaseManager 证据审计 | IN PROGRESS | 证据报告；结论前不折叠 |
 | 7 | `W1-AUDIT-01` Principal Engineer 独立审计 | PENDING | 缺陷清单 + 复现/证据/RCA/最小修复 |
 | 8 | `W1-BMD-01` 当前 main 部署 + 2h/8h/24h | BLOCKED（需代码冻结 + BMD 窗口） | exact-tuple 证据 |
 | — | Backlog：Starting stop / force-release / GStreamer HLS / ENDLIST | BACKLOG | 产品/架构裁决后入队 |

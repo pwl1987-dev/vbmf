@@ -93,10 +93,10 @@ fn main() {
         }
     }
 
-    // Gate 7 (feature `hardware-test`): verbose Device Registry (model/serial/status) for BMD.
-    // A2-0: 无条件打印保留（hardware-test 特性 boot 行为）; VBMF_REGISTRY_ONLY
-    // env 入口已迁 gates::registry（生产 bin 对该 env 零 dispatch 责任）。
-    #[cfg(feature = "hardware-test")]
+    // Gate 7 (feature `hardware-test` + `gates`): verbose Device Registry for BMD.
+    // A2-0: hardware-test 特性 boot 行为; gates 模块自 W0-CODE-04 起不再进入
+    // 生产编译面，因此本诊断打印要求两者同时启用。
+    #[cfg(all(feature = "hardware-test", feature = "gates"))]
     media_agent::gates::registry::print_registry();
 
     // P0.7C-8: 诊断路径 SessionManager 提升到 transport 上下文 (生产路径 None → 503 契约诚实)。
