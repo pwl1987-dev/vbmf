@@ -106,7 +106,8 @@ GStreamer HLS start-number / operator stop ENDLIST；control-plane 仍非 requir
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `fc7abfa`（W2 软件收口）；本轮代码起点 `9fffc42` 前的 `b0dbe22`；W1 起点 `c9f84dc`。
+- 写入时 live `main` = `efbccf2`（W2 软件收口 + 最终 CI 记录）；candidate code = `fc7abfa`；
+  本轮代码起点 `9fffc42` 前的 `b0dbe22`；W1 起点 `c9f84dc`。
 - 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
 - 工作树：干净（PR #116 旧改动在 `stash@{0}` 与远端分支双份保全）。
 - required contexts（分支保护实际值，8 个）：`rust-format`、`rust-test-matrix`、`rust-clippy`、
@@ -140,14 +141,16 @@ GStreamer HLS start-number / operator stop ENDLIST；control-plane 仍非 requir
 |---|---|---|
 | 代码实现 | `fc7abfa` 含 Wave 0 + W1 + W2 | 见 §2 提交链 |
 | 软件验证 | PASS（变更范围内） | BMD check clone：mock 591 / ffmpeg 416（2 ignored real-binary）/ gstreamer 419 / clippy mock+ffmpeg+bmd+gstreamer / fmt / ARCH gate；真实 FFmpeg lifecycle ignored test PASS；双 GStreamer SelfTest 隔离 PASS；gates 371；docs 全量 PASS |
-| GitHub CI | PASS @ exact `e960db5`；`fc7abfa` 重跑以 run 记录为准 | media-agent 7 job + `v3-harness-tooling` + `control-plane` + `doc-consistency` 全 success（10/10） |
+| GitHub CI | PASS @ exact final HEAD `efbccf2`（candidate code `fc7abfa`） | media-agent 7 job + `v3-harness-tooling` + `control-plane` + `doc-consistency` 全 success（10/10） |
 | BMD Runtime（当前 main） | **NOT DEPLOYED / 长稳 DEFERRED** | 生产 agent 仍是 `0.1.0-885b766`；候选 `fc7abfa` 仅构建冻结。v3 ladder 需独占 BMD：8080 被生产占用、`PROTECTED_PID=992634` 已不存在 ⇒ **verification deferred** |
 | DeckLink 硬件（当前 main） | **NOT EXERCISED** | 未跑 live smoke；旧 RF-FF / RF-SRC hardware evidence 只绑定当时 exact commit，不继承 |
 | 长期稳定性（当前 main） | **NOT VERIFIED** | PR-STAB-01 只绑定 `8b68f7b4` / `c569aca7` / DV `16.5a1` / kernel `7.0.0-44-generic`；main 已前进 ⇒ 绑定失效 |
 | PR-STAB-01 历史 | 2h/8h/24h 全 PASS（历史事实） | 不得表述为“当前 main 稳定”；重跑必须从 2h 起步，禁止缩短/替代 |
 
 CI 事实记录：
-- `e960db5`（W2 收口，exact HEAD）：media-agent CI 7/7 job success（rust-format / gstreamer-build /
+- `efbccf2`（W2 最终 HEAD，candidate code `fc7abfa`）：media-agent CI 7/7 job success
+  + `v3-harness-tooling` success + `control-plane` success + `doc-consistency` success（10/10）。
+- `e960db5`（W2 初版收口）：media-agent CI 7/7 job success（rust-format / gstreamer-build /
   rust-clippy / session-lifecycle / rust-test-matrix / architecture-portability / hardware-test-compile）
   + `v3-harness-tooling` success（含新增零依赖 docs links/numbers 步骤）+ `control-plane` success +
   `doc-consistency` success（PyYAML 6.0.2 全量 docs gate）。合计 10/10。
@@ -163,7 +166,7 @@ CI 事实记录：
 
 ## 8. Risks / Blockers
 
-1. **稳定性绑定已失效（最高）**：当前 main（`fc7abfa`）不能引用 PR-STAB-01 PASS；候选冻结后必须
+1. **稳定性绑定已失效（最高）**：当前 main（`efbccf2`，code `fc7abfa`）不能引用 PR-STAB-01 PASS；候选冻结后必须
    走 exact-commit 2h → 8h → 24h ladder。禁止用旧证据/短跑/循环加速替代。
 2. **BMD 生产漂移 / 窗口**：生产 agent `0.1.0-885b766` + Control Plane source `8b68f7b4` ≠ 候选 `fc7abfa`。
    部署候选必须按 PR-01B provenance 六环链；当前 v3 ladder **DEFERRED**（8080 占用、protected
@@ -204,7 +207,7 @@ CI 事实记录：
 - ~~GStreamer 多会话 intake/agent_state~~ **DONE（W2-EVENT-01）**：单 drain + identity fan-out + 单全局 reducer。
 - ~~`retired` 有界化~~ **DONE（W2-BOUND-01）**：recover-idle 回收；churn 测试为空。
 - ~~文档门禁~~ **DONE（W2-CI-01）**：`check_docs.py` 全量 PASS；required 零依赖子集 + 非 required 全量 lane。
-- ~~CI 完整性~~ — **CLEARED（2026-12-10）**：`e960db5` exact-HEAD 10/10 success；BMD media runner 的
+- ~~CI 完整性~~ — **CLEARED（2026-12-10）**：`efbccf2` exact-HEAD 10/10 success；BMD media runner 的
   GitHub checkout 间歇超时仍按基础设施问题 rerun，不降级代码门禁。
 
 ## 10. Task Queue
