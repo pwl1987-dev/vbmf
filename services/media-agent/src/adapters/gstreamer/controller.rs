@@ -180,6 +180,21 @@ impl GstInstance {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
+            // W2-LIFECYCLE-01: never block the shared tick/stop path on an
+            // unbounded GLib thread join. If the bus thread does not exit in
+            // the bound, keep the instance + handle and fail closed so stop can
+            // be retried; resources are not released.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !t.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !t.is_finished() {
+                self.thread = Some(t);
+                return Err(PipelineError::StopFailed(
+                    "bus watch thread did not exit within 2s (stop unconfirmed; instance kept for retry)"
+                        .into(),
+                ));
+            }
             let _ = t.join();
         }
         Ok(())

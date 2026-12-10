@@ -2265,6 +2265,19 @@ impl SessionManager {
             StartRollback::Canceled => {
                 // Starting → Stopping → Released: resources are released only
                 // after every backend.stop above was confirmed.
+                {
+                    let mut guard = self.sessions.lock().unwrap();
+                    if let Some(inner) = guard.get_mut(id) {
+                        let _ = Self::transition_state(
+                            &mut inner.session.state,
+                            SessionState::Releasing,
+                        );
+                        let _ = Self::transition_state(
+                            &mut inner.session.state,
+                            SessionState::Released,
+                        );
+                    }
+                }
                 let _ = self.set_phase(id, SessionPhase::Stopping);
                 let _ = self.set_phase(id, SessionPhase::Released);
                 tracing::info!(
