@@ -150,12 +150,19 @@ impl AdapterRegistry {
     }
 
     /// Neutral acceptance view exposes one backend plus one process inspector;
-    /// both point to the same concrete adapter instance.
+    /// both point to the same concrete adapter instance. The frame progress
+    /// registry (P1-5c) is the same instance the backend feeds.
     #[cfg(feature = "ffmpeg-backend")]
     pub(crate) fn build_backend_with_manifest(
         discovered: &[crate::contracts::provider::DiscoveredDevice],
         manifest: &crate::resolver::DeviceBindingManifest,
-    ) -> Result<crate::contracts::backend::BackendWithInspector, String> {
+    ) -> Result<
+        (
+            crate::contracts::backend::BackendWithInspector,
+            std::sync::Arc<crate::frame_progress::FrameProgressRegistry>,
+        ),
+        String,
+    > {
         ensure_adapter_selection_safe()?;
         crate::adapters::build_process_backend_with_manifest(discovered, manifest)
     }
@@ -164,8 +171,13 @@ impl AdapterRegistry {
     /// network-only production composition (no DeviceBindingManifest, no
     /// device discovery by design — plan D10).
     #[cfg(feature = "ffmpeg-backend")]
-    pub(crate) fn build_network_process_backend(
-    ) -> Result<crate::contracts::backend::BackendWithInspector, String> {
+    pub(crate) fn build_network_process_backend() -> Result<
+        (
+            crate::contracts::backend::BackendWithInspector,
+            std::sync::Arc<crate::frame_progress::FrameProgressRegistry>,
+        ),
+        String,
+    > {
         ensure_adapter_selection_safe()?;
         Ok(crate::adapters::build_process_backend())
     }

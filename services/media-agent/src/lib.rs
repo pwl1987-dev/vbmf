@@ -46,11 +46,11 @@ pub mod event_intake; // A2-8-03-01-B/C: internal 平面唯一 drain 边界 + cu
 pub mod event_projection; // P0.7C-6: Event Projection Foundation (Runtime→Event→Projection 生产边)
 pub mod events; // 0.6D: RuntimeEvent canonical 事件契约 + 归一化映射 + 有界事件日志
 pub mod fixture; // HW-PORT-01 / MEDIA-RT-01 复用的 BMD-SDI-LOOPBACK Fixture (host-specific 证据)
+#[cfg(feature = "ffmpeg-backend")]
+pub mod frame_progress; // P1-5c: vendor-neutral per-pipeline FFmpeg frame-progress registry
 pub mod gates; // A2-0: 真机验收入口族（gates/ 模块族; 入口归 media-agent-gates bin）
 pub mod graph_intent;
 pub mod health;
-#[cfg(feature = "ffmpeg-backend")]
-pub mod hls_evidence; // P1-5b: FFmpeg HLS output evidence → SignalVerified (production HLS lane)
 pub mod hw_port_01; // HW-PORT-01 Gate: 端口级绑定闭环验收
 pub mod idempotency; // P0.7C-4: Idempotency (D9-A~E: 同一命令语义 + 原子 claim + replay/conflict)
 pub mod internal_control; // RCE-01A: Internal Runtime Control (/internal/v1/agent JSON-RPC 四方法; 生产组合根唯一可写控制入口)
@@ -58,6 +58,8 @@ pub mod lease;
 pub mod network_binding; // RF-SRC-RTMP-02 TG-1: NetworkSourceBinding startup manifest (D3/INV-3)
 pub mod normalize; // P0.7B-1: Normalize Foundation — Raw → CanonicalMediaDescriptor (纯函数)
 pub mod normalize_execution; // RF-NORM-01: explicit RAW target/plan/evidence domain
+#[cfg(feature = "ffmpeg-backend")]
+pub mod output_evidence; // P1-5b/c: FFmpeg output evidence (HLS segments / frame progress) → SignalVerified
 pub mod pipeline;
 pub mod pipeline_events; // C7: 中性共享事件/健康类型模块 (不依赖 gstreamer crate)
 pub mod port; // 五层模型: Device → Port → Capability → Runtime Binding → Signal

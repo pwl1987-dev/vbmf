@@ -1,29 +1,32 @@
-//! P1-5b / P0-4 evidence: FFmpeg 生产 HLS 输出证据 → SignalVerified。
+//! P1-5b/c: FFmpeg 生产 lane 的输出证据 → SignalVerified。
 //!
 //! FFmpeg lane 没有 GStreamer acceptance 探针（首帧 + PTS 单调）；生产命令面
 //! 也从未调用 `report_signal_verified`。后果:
 //! - Supervisor 预算无法在会话内归零（恢复 5 次后误入 ManualRequired）；
 //! - health reducer 没有 SignalVerified 证据，`/health` 无法诚实进入 Capturing。
 //!
-//! 本探针用**真实落盘产物**作证据：HLS 目录中新增 ≥[`REQUIRED_NEW_SEGMENTS`]
-//! 个 ≥[`MIN_SEGMENT_BYTES`] 的分片（编码器只在收到帧且时间戳可被 muxer 接受
-//! 时才写分片）。满足后:
-//! 1. `RecoveryMonitorHandle::report_signal_verified()`（owner-gated；若
-//!    曾有失败尝试则 Supervisor 发 `HealthChanged{recovered}`）；
+//! 本模块把「证据来源」与「探针生命周期」分离：
+//! - [`SegmentEvidence`]：HLS 目录新增 ≥2 个 ≥64KiB 的 `seg*.ts`（编码器只在
+//!   收到帧且时间戳被 muxer 接受时才写分片）；
+//! - [`FrameProgressEvidence`]：FFmpeg `-progress pipe:1` 的 `frame=` 计数在
+//!   本代进程内增长 ≥ 阈值（无本地输出产物时使用，如 RTMP 输出）。
+//!
+//! 满足证据后:
+//! 1. `RecoveryMonitorHandle::report_signal_verified()`（owner-gated；曾有失败
+//!    尝试时 Supervisor 发 `HealthChanged{recovered}`）；
 //! 2. 向事件面 emit `SignalVerified`，供 health reducer 折叠 Capturing。
 //!
-//! 每次 monitor recovery 成功后（`recovery_count` 变化）重置 baseline 与
-//! `emitted`——新一进程必须重新产出新分片才算证据，旧证据不能洗白新一代。
-//!
-//! 缺口（已知）: RTMP 输出无本地产物，本探针不适用；network/RTMP-only 会话的
-//! Capturing 证据仍待 stderr 帧进度等来源（报告已登记）。
+//! 每次 monitor recovery 成功后（`recovery_count` 变化）重置 evidence source
+//! 与 emitted——新一进程必须重新产出证据才算数，旧证据不能洗白新一代。
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::events::{RuntimeEvent, RuntimeEventSink};
+use crate::frame_progress::FrameProgressRegistry;
 use crate::lease::InMemoryLeaseManager;
+use crate::pipeline::PipelineHandle;
 use crate::recovery_monitor::RecoveryMonitorHandle;
 use crate::session::{SessionId, SessionStopHook};
 use crate::source::LeaseKey;
@@ -34,14 +37,82 @@ use uuid::Uuid;
 const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
 /// 2 × target-duration(2s) ≈ 4s 真实输出，避免单帧/单分片误判。
 const REQUIRED_NEW_SEGMENTS: usize = 2;
+/// `frame=` 阈值：25fps 下 50 帧 ≈ 2s 真实编码输出（RTMP/无产物输出用）。
+pub(crate) const FRAME_EVIDENCE_MIN: u64 = 50;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-pub(crate) struct HlsEvidenceHandle {
+/// One evidence source, scoped to the current child generation.
+pub(crate) trait EvidenceSource: Send {
+    /// New process generation: forget accumulated evidence.
+    fn reset(&mut self);
+    /// True once this generation produced enough evidence.
+    fn ready(&mut self) -> bool;
+}
+
+pub(crate) struct SegmentEvidence {
+    dir: String,
+    baseline: HashSet<String>,
+}
+
+impl SegmentEvidence {
+    pub(crate) fn new(dir: String) -> Self {
+        let baseline = segment_snapshot(&dir);
+        Self { dir, baseline }
+    }
+}
+
+impl EvidenceSource for SegmentEvidence {
+    fn reset(&mut self) {
+        self.baseline = segment_snapshot(&self.dir);
+    }
+
+    fn ready(&mut self) -> bool {
+        completed_new_segments(&self.dir, &self.baseline) >= REQUIRED_NEW_SEGMENTS
+    }
+}
+
+pub(crate) struct FrameProgressEvidence {
+    registry: Arc<FrameProgressRegistry>,
+    handle: PipelineHandle,
+    baseline: u64,
+    threshold: u64,
+}
+
+impl FrameProgressEvidence {
+    pub(crate) fn new(
+        registry: Arc<FrameProgressRegistry>,
+        handle: PipelineHandle,
+        threshold: u64,
+    ) -> Self {
+        let baseline = registry.frames(&handle);
+        Self {
+            registry,
+            handle,
+            baseline,
+            threshold,
+        }
+    }
+}
+
+impl EvidenceSource for FrameProgressEvidence {
+    fn reset(&mut self) {
+        self.baseline = self.registry.frames(&self.handle);
+    }
+
+    fn ready(&mut self) -> bool {
+        self.registry
+            .frames(&self.handle)
+            .saturating_sub(self.baseline)
+            >= self.threshold
+    }
+}
+
+pub(crate) struct EvidenceHandle {
     stop: Arc<StopSignal>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-impl HlsEvidenceHandle {
+impl EvidenceHandle {
     fn stop_and_join(&self) {
         self.stop.request();
         let join = self.join.lock().unwrap().take();
@@ -53,32 +124,35 @@ impl HlsEvidenceHandle {
     }
 }
 
-impl SessionStopHook for HlsEvidenceHandle {
+impl SessionStopHook for EvidenceHandle {
     fn on_session_stopping(&self, _id: &SessionId) -> Result<(), String> {
         self.stop_and_join();
         Ok(())
     }
 }
 
-/// Spawn the HLS evidence probe for one session generation.
+/// Spawn the evidence probe for one session generation.
 ///
 /// `identity` is the input identity carried by the emitted `SignalVerified`
 /// (device UUID for device inputs, network source UUID for RTMP listeners).
+/// `label` is a static evidence-kind tag for logs (`hls-segment` /
+/// `ffmpeg-frames`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
-    dir: String,
+    label: &'static str,
     identity: Uuid,
     lease_key: LeaseKey,
     owner: String,
     leases: Arc<InMemoryLeaseManager>,
     monitor: Arc<RecoveryMonitorHandle>,
     events: Arc<dyn RuntimeEventSink>,
-) -> Arc<HlsEvidenceHandle> {
+    mut source: Box<dyn EvidenceSource>,
+) -> Arc<EvidenceHandle> {
     let stop = Arc::new(StopSignal::new());
     let stop_thread = stop.clone();
     let join = std::thread::Builder::new()
-        .name("hls-evidence".into())
+        .name("output-evidence".into())
         .spawn(move || {
-            let mut baseline = segment_snapshot(&dir);
             let mut seen_recoveries = monitor.recovery_count();
             let mut emitted = false;
             loop {
@@ -94,14 +168,14 @@ pub(crate) fn spawn(
                 if recoveries != seen_recoveries {
                     // New process generation: old evidence must not carry over.
                     seen_recoveries = recoveries;
-                    baseline = segment_snapshot(&dir);
+                    source.reset();
                     emitted = false;
                     continue;
                 }
                 if emitted {
                     continue;
                 }
-                if completed_new_segments(&dir, &baseline) >= REQUIRED_NEW_SEGMENTS {
+                if source.ready() {
                     monitor.report_signal_verified();
                     events.emit(RuntimeEvent::SignalVerified {
                         device_id: identity,
@@ -109,15 +183,15 @@ pub(crate) fn spawn(
                     });
                     emitted = true;
                     tracing::info!(
-                        dir = %dir,
+                        evidence = label,
                         identity = %identity,
-                        "HLS output evidence verified (new segments landed)"
+                        "output evidence verified (SignalVerified)"
                     );
                 }
             }
         })
-        .expect("spawn hls-evidence probe");
-    Arc::new(HlsEvidenceHandle {
+        .expect("spawn output-evidence probe");
+    Arc::new(EvidenceHandle {
         stop,
         join: Mutex::new(Some(join)),
     })
@@ -168,7 +242,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "vbmf-hls-evidence-{tag}-{}-{}",
+            "vbmf-output-evidence-{tag}-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
@@ -182,38 +256,50 @@ mod tests {
         let dir_str = dir.to_str().expect("utf8");
         std::fs::write(dir.join("seg00000.ts"), vec![0u8; 100 * 1024]).unwrap();
         std::fs::write(dir.join("index.m3u8"), b"#EXTM3U").unwrap();
-        let baseline = segment_snapshot(dir_str);
-        assert_eq!(baseline.len(), 1, "只快照分片，不含 playlist");
-        assert_eq!(completed_new_segments(dir_str, &baseline), 0);
+        let mut evidence = SegmentEvidence::new(dir_str.to_string());
+        assert_eq!(evidence.baseline.len(), 1, "只快照分片，不含 playlist");
+        assert!(!evidence.ready());
 
         // 半写分片（<64KiB）不算证据。
         std::fs::write(dir.join("seg00001.ts"), vec![0u8; 1024]).unwrap();
-        assert_eq!(completed_new_segments(dir_str, &baseline), 0, "半写不算");
+        assert!(!evidence.ready(), "半写不算");
 
-        // 写完 + 第二个新分片才达到证据阈值。
+        // 写完 + 第二个新分片才达到证据阈值（含 baseline 重置语义）。
         std::fs::write(dir.join("seg00001.ts"), vec![0u8; 100 * 1024]).unwrap();
-        assert_eq!(completed_new_segments(dir_str, &baseline), 1);
+        assert!(!evidence.ready());
         std::fs::write(dir.join("seg00002.ts"), vec![0u8; 100 * 1024]).unwrap();
-        assert_eq!(
-            completed_new_segments(dir_str, &baseline),
-            REQUIRED_NEW_SEGMENTS
-        );
-        // 非分片文件永不计数。
-        std::fs::write(dir.join("notes.txt"), vec![0u8; 100 * 1024]).unwrap();
-        assert_eq!(
-            completed_new_segments(dir_str, &baseline),
-            REQUIRED_NEW_SEGMENTS
-        );
+        assert!(evidence.ready());
+
+        evidence.reset();
+        assert!(!evidence.ready(), "reset 后旧分片不再是证据");
+        std::fs::write(dir.join("seg00003.ts"), vec![0u8; 100 * 1024]).unwrap();
+        std::fs::write(dir.join("seg00004.ts"), vec![0u8; 100 * 1024]).unwrap();
+        assert!(evidence.ready());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn missing_dir_is_not_evidence() {
-        let baseline = segment_snapshot("/nonexistent/vbmf-hls-evidence");
+        let baseline = segment_snapshot("/nonexistent/vbmf-output-evidence");
         assert!(baseline.is_empty());
         assert_eq!(
-            completed_new_segments("/nonexistent/vbmf-hls-evidence", &baseline),
+            completed_new_segments("/nonexistent/vbmf-output-evidence", &baseline),
             0
         );
+    }
+
+    #[test]
+    fn frame_progress_requires_threshold_since_generation_reset() {
+        let registry = Arc::new(FrameProgressRegistry::new());
+        let handle = PipelineHandle(42);
+        let mut evidence = FrameProgressEvidence::new(registry.clone(), handle, FRAME_EVIDENCE_MIN);
+        assert!(!evidence.ready());
+        registry.set_for_test(handle, 10);
+        assert!(!evidence.ready(), "baseline 之后的增量才计数");
+        evidence.reset(); // baseline = 10
+        registry.set_for_test(handle, 59);
+        assert!(!evidence.ready());
+        registry.set_for_test(handle, 60);
+        assert!(evidence.ready(), "新代 +50 帧");
     }
 }

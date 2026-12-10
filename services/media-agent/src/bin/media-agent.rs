@@ -732,6 +732,7 @@ fn main() {
                             world.lease_manager.clone(),
                             world.event_sink.clone(),
                             media_agent::config::PrototypeOutputConfig::from_env().hls_dir,
+                            ffmpeg_composition.frame_progress.clone(),
                         ),
                     ));
                     // P0-4: FFmpeg 构建没有 ingest watchdog——由单一全局 reducer
@@ -904,6 +905,7 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
                 composition.lease_manager.clone(),
                 composition.event_sink.clone(),
                 media_agent::config::PrototypeOutputConfig::from_env().hls_dir,
+                composition.frame_progress.clone(),
             ),
         ));
     // P0-4: network-only 平面同样没有 watchdog；单一 reducer 消费 internal 事件面。
