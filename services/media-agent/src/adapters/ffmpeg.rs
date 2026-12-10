@@ -22,7 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -97,6 +97,13 @@ type StderrCapture = (Arc<Mutex<StderrRing>>, std::thread::JoinHandle<()>);
 ///   recovery monitor (which owns the signal history).
 /// * everything else is `UnknownExit` (D7/D8: ManualRequired, never an
 ///   exploratory restart).
+///
+/// P1-5c: parse a `-progress` line. The progress writer emits one
+/// `key=value` per newline (`frame=123`); other keys and `N/A` are ignored.
+fn parse_progress_frame(line: &str) -> Option<u64> {
+    line.trim().strip_prefix("frame=")?.trim().parse().ok()
+}
+
 fn classify_network_exit(status: &ExitStatus, ring: &StderrRing) -> NetworkExitClass {
     let _ = status;
     let text = ring.recent_text();
@@ -112,6 +119,57 @@ fn classify_network_exit(status: &ExitStatus, ring: &StderrRing) -> NetworkExitC
     NetworkExitClass::UnknownExit
 }
 
+/// P1-5c: per-pipeline FFmpeg progress (`-progress pipe:1`, `frame=` key of the
+/// current child generation). Sessions whose output has no local artifact
+/// (RTMP) use this as their SignalVerified evidence, mirroring the HLS
+/// segment probe. The counter is reset to 0 before every spawn so a recovered
+/// generation starts from zero; the probe re-baselines on recovery.
+#[derive(Debug, Default)]
+pub struct FrameProgressRegistry {
+    entries: Mutex<HashMap<PipelineHandle, Arc<AtomicU64>>>,
+}
+
+impl FrameProgressRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn entry(&self, handle: PipelineHandle) -> Arc<AtomicU64> {
+        self.entries
+            .lock()
+            .unwrap()
+            .entry(handle)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    /// Latest `frame=` value of the current child generation (0 when absent).
+    pub fn frames(&self, handle: &PipelineHandle) -> u64 {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(handle)
+            .map(|counter| counter.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    fn remove(&self, handle: &PipelineHandle) {
+        self.entries.lock().unwrap().remove(handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, handle: PipelineHandle, frames: u64) {
+        self.entry(handle).store(frames, Ordering::SeqCst);
+    }
+}
+
+/// P1-5c: stdout progress reader handle + stderr capture handle + child.
+type SpawnPlanParts = (
+    Child,
+    Option<StderrCapture>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
 struct FfmpegInstance {
     plan: PipelinePlan,
     child: Option<Child>,
@@ -121,6 +179,9 @@ struct FfmpegInstance {
     /// independent reader thread into this bounded ring (D9).
     stderr_ring: Option<Arc<Mutex<StderrRing>>>,
     stderr_reader: Option<std::thread::JoinHandle<()>>,
+    /// P1-5c: `-progress pipe:1` reader target (latest frame count).
+    frame_progress: Arc<AtomicU64>,
+    progress_reader: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Concrete live FFmpeg backend. One instance owns one child-process table.
@@ -132,6 +193,9 @@ pub struct FFmpegBackend {
     #[cfg(test)]
     test_args: Option<Vec<String>>,
     instances: Mutex<HashMap<PipelineHandle, FfmpegInstance>>,
+    /// Shared with the composition root so the session evidence probe can read
+    /// per-pipeline frame progress (P1-5c).
+    progress: Arc<FrameProgressRegistry>,
 }
 
 impl Default for FFmpegBackend {
@@ -160,7 +224,13 @@ impl FFmpegBackend {
             #[cfg(test)]
             test_args: None,
             instances: Mutex::new(HashMap::new()),
+            progress: Arc::new(FrameProgressRegistry::new()),
         }
+    }
+
+    /// P1-5c: composition-root view of the per-pipeline frame counters.
+    pub fn frame_progress(&self) -> Arc<FrameProgressRegistry> {
+        self.progress.clone()
     }
 
     /// Build the FFmpeg runtime view only from the already-provisioned manifest plus
@@ -190,6 +260,7 @@ impl FFmpegBackend {
             runtime_bindings: Arc::new(runtime_bindings),
             test_args: Some(args.iter().map(|s| (*s).to_string()).collect()),
             instances: Mutex::new(HashMap::new()),
+            progress: Arc::new(FrameProgressRegistry::new()),
         }
     }
 
@@ -517,6 +588,10 @@ impl FFmpegBackend {
                 unreachable!("validate_plan rejected unsupported device binding class")
             }
         }
+        // P1-5c: machine-readable progress (`frame=`) on stdout, independent of
+        // `-loglevel error`/`-nostats`. Evidence source for sessions without a
+        // local output artifact (RTMP).
+        cmd.args(["-progress", "pipe:1"]);
         Self::append_output_args(&mut cmd, &plan.outputs);
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -554,11 +629,34 @@ impl FFmpegBackend {
         (ring, reader)
     }
 
+    /// P1-5c: independent stdout reader for `-progress pipe:1` key/value
+    /// blocks (`frame=<n>`), updating the per-pipeline counter.
+    fn spawn_progress_reader(
+        pipe: std::process::ChildStdout,
+        frames: Arc<AtomicU64>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("ffmpeg-progress-reader".into())
+            .spawn(move || {
+                let reader = std::io::BufReader::new(pipe);
+                for line in std::io::BufRead::lines(reader) {
+                    let Ok(line) = line else { break };
+                    if let Some(frame) = parse_progress_frame(&line) {
+                        frames.store(frame, Ordering::SeqCst);
+                    }
+                }
+            })
+            .expect("spawn ffmpeg progress reader")
+    }
+
     /// D9 reaping order: the child is terminated and reaped FIRST, then the
-    /// reader thread is joined (EOF guarantees its exit) so stop/recover/
+    /// reader threads are joined (EOF guarantees their exit) so stop/recover/
     /// close/Drop never leave a reader or child behind.
     fn reap_reader(instance: &mut FfmpegInstance) {
         if let Some(reader) = instance.stderr_reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(reader) = instance.progress_reader.take() {
             let _ = reader.join();
         }
     }
@@ -566,7 +664,8 @@ impl FFmpegBackend {
     fn spawn_plan(
         &self,
         plan: &PipelinePlan,
-    ) -> Result<(Child, Option<StderrCapture>), PipelineError> {
+        frame_progress: &Arc<AtomicU64>,
+    ) -> Result<SpawnPlanParts, PipelineError> {
         let mut cmd = self.command_for_plan(plan)?;
         let network_listener = matches!(plan.source, SourcePlan::Network { .. });
         if network_listener {
@@ -574,6 +673,11 @@ impl FFmpegBackend {
             // independent reader thread; all other plans keep null stderr.
             cmd.stderr(Stdio::piped());
         }
+        // P1-5c: `-progress pipe:1` is machine-readable on stdout even under
+        // `-loglevel error`; drained by an independent reader thread.
+        cmd.stdout(Stdio::piped());
+        // New child generation: frame counters restart from zero.
+        frame_progress.store(0, Ordering::SeqCst);
         let mut child = cmd.spawn().map_err(|e| {
             PipelineError::StartFailed(format!(
                 "ffmpeg spawn failed (binary={}): {e}",
@@ -585,7 +689,11 @@ impl FFmpegBackend {
         } else {
             None
         };
-        Ok((child, reader_parts))
+        let progress_reader = child
+            .stdout
+            .take()
+            .map(|pipe| Self::spawn_progress_reader(pipe, frame_progress.clone()));
+        Ok((child, reader_parts, progress_reader))
     }
 
     /// 停止宽限：SIGTERM 后给 ffmpeg 收尾当前分片（HLS 连续性）的时间；
@@ -738,6 +846,7 @@ impl MediaBackend for FFmpegBackend {
     fn instantiate(&self, plan: &PipelinePlan) -> Result<PipelineHandle, PipelineError> {
         self.validate_plan(plan)?;
         let handle = PipelineHandle(NEXT_PIPELINE_ID.fetch_add(1, Ordering::SeqCst));
+        let frame_progress = self.progress.entry(handle);
         self.instances.lock().unwrap().insert(
             handle,
             FfmpegInstance {
@@ -747,6 +856,8 @@ impl MediaBackend for FFmpegBackend {
                 observe_error_reported: false,
                 stderr_ring: None,
                 stderr_reader: None,
+                frame_progress,
+                progress_reader: None,
             },
         );
         Ok(handle)
@@ -762,12 +873,14 @@ impl MediaBackend for FFmpegBackend {
                 "FFmpeg handle already started: {handle:?}"
             )));
         }
-        let (child, reader_parts) = self.spawn_plan(&instance.plan)?;
+        let (child, reader_parts, progress_reader) =
+            self.spawn_plan(&instance.plan, &instance.frame_progress)?;
         instance.child = Some(child);
         if let Some((ring, reader)) = reader_parts {
             instance.stderr_ring = Some(ring);
             instance.stderr_reader = Some(reader);
         }
+        instance.progress_reader = progress_reader;
         instance.started = true;
         instance.observe_error_reported = false;
         Ok(())
@@ -787,6 +900,7 @@ impl MediaBackend for FFmpegBackend {
         instance.child = None;
         instance.stderr_ring = None;
         instances.remove(handle);
+        self.progress.remove(handle);
         Ok(())
     }
 
@@ -808,12 +922,14 @@ impl MediaBackend for FFmpegBackend {
         Self::reap_reader(instance);
         instance.child = None;
         instance.stderr_ring = None;
-        let (child, reader_parts) = self.spawn_plan(&instance.plan)?;
+        let (child, reader_parts, progress_reader) =
+            self.spawn_plan(&instance.plan, &instance.frame_progress)?;
         instance.child = Some(child);
         if let Some((ring, reader)) = reader_parts {
             instance.stderr_ring = Some(ring);
             instance.stderr_reader = Some(reader);
         }
+        instance.progress_reader = progress_reader;
         instance.observe_error_reported = false;
         Ok(())
     }
@@ -1210,6 +1326,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "128000"]));
         assert!(args.windows(2).any(|w| w == ["-start_number", "42"]));
+        assert!(args.windows(2).any(|w| w == ["-progress", "pipe:1"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["-hls_flags", "delete_segments+append_list+omit_endlist"]));
@@ -1408,6 +1525,47 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[test]
+    fn ffmpeg_progress_key_parsing() {
+        assert_eq!(parse_progress_frame("frame=123\n"), Some(123));
+        assert_eq!(parse_progress_frame("frame=0"), Some(0));
+        assert_eq!(parse_progress_frame("  frame=  7 "), Some(7));
+        assert_eq!(parse_progress_frame("fps=25.0"), None);
+        assert_eq!(parse_progress_frame("frame=N/A"), None);
+        assert_eq!(parse_progress_frame("progress=continue"), None);
+    }
+
+    #[test]
+    fn ffmpeg_progress_pipe_updates_frame_registry_and_stop_removes_it() {
+        // P1-5c: `-progress pipe:1` 的 frame= 必须进入共享 registry（RTMP/
+        // 无产物输出的会话以它为 SignalVerified 证据）；stop 后条目移除。
+        let backend = FFmpegBackend::with_test_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf 'frame=7\\nprogress=continue\\nframe=123\\nprogress=continue\\n'; exec sleep 100",
+            ],
+        );
+        let handle = backend.instantiate(&PipelinePlan::self_test()).unwrap();
+        backend.start(&handle).unwrap();
+        let progress = backend.frame_progress();
+        let mut seen = 0;
+        for _ in 0..100 {
+            seen = progress.frames(&handle);
+            if seen >= 123 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(seen, 123, "latest frame= value must reach the registry");
+        backend.stop(&handle).unwrap();
+        assert_eq!(
+            progress.frames(&handle),
+            0,
+            "stop removes the per-handle registry entry"
+        );
     }
 
     #[test]

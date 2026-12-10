@@ -168,6 +168,9 @@ pub struct FfmpegSessionComposition {
     pub registry: crate::port::PortRegistry,
     pub authorizations:
         Arc<std::collections::HashMap<uuid::Uuid, crate::resolver::BindingAuthorization>>,
+    /// P1-5c: per-pipeline FFmpeg `frame=` progress (SignalVerified evidence
+    /// for sessions without a local output artifact).
+    pub frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
 }
 
 /// RF-SRC-RTMP-02 closure: startup composition mode (frozen D10/D11).
@@ -248,7 +251,7 @@ pub fn build_ffmpeg_session_composition(
     let resources = crate::resource::SharedResourceRegistry::new(
         crate::resource::ResourceRegistry::derive_from_discovery(&registry),
     );
-    let (backend, process_inspector) =
+    let ((backend, process_inspector), frame_progress) =
         crate::registry::AdapterRegistry::build_backend_with_manifest(
             &world.discovered,
             &manifest,
@@ -278,6 +281,7 @@ pub fn build_ffmpeg_session_composition(
         process_inspector,
         registry,
         authorizations,
+        frame_progress,
     })
 }
 
@@ -316,6 +320,8 @@ pub struct FfmpegNetworkComposition {
     /// P0-4: internal 平面唯一 drain 边界（network-only 没有 watchdog，
     /// 由 agent_health reducer 消费；不得再加第二消费者）。
     pub event_intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
+    /// P1-5c: per-pipeline FFmpeg `frame=` progress (SignalVerified evidence).
+    pub frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
 }
 
 /// Build the production network-only composition from configuration.
@@ -380,7 +386,7 @@ pub fn build_ffmpeg_network_only_composition_with(
         supervisor.lock().unwrap().register(source_id.0);
     }
 
-    let (backend, process_inspector) =
+    let ((backend, process_inspector), frame_progress) =
         crate::registry::AdapterRegistry::build_network_process_backend()?;
     let manager = Arc::new(crate::session::SessionManager::new(
         resources.clone(),
@@ -417,6 +423,7 @@ pub fn build_ffmpeg_network_only_composition_with(
         binding,
         event_sink,
         event_intake,
+        frame_progress,
     })
 }
 

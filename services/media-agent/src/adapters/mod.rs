@@ -21,24 +21,33 @@ pub(crate) fn build_process_media_backend_with_manifest(
     discovered: &[crate::contracts::provider::DiscoveredDevice],
     manifest: &crate::resolver::DeviceBindingManifest,
 ) -> Result<std::sync::Arc<dyn crate::contracts::backend::MediaBackend>, String> {
-    let (backend, _) = build_process_backend_with_manifest(discovered, manifest)?;
-    Ok(backend)
+    let (backend_and_inspector, _progress) =
+        build_process_backend_with_manifest(discovered, manifest)?;
+    Ok(backend_and_inspector.0)
 }
 
 /// Composition-root-only neutral view for acceptance fault injection. Runtime
-/// ownership remains the trait object held by SessionManager.
+/// ownership remains the trait object held by SessionManager. The frame
+/// progress registry (P1-5c) is the same instance the backend feeds.
 #[cfg(feature = "ffmpeg-backend")]
 pub(crate) fn build_process_backend_with_manifest(
     discovered: &[crate::contracts::provider::DiscoveredDevice],
     manifest: &crate::resolver::DeviceBindingManifest,
-) -> Result<crate::contracts::backend::BackendWithInspector, String> {
+) -> Result<
+    (
+        crate::contracts::backend::BackendWithInspector,
+        std::sync::Arc<ffmpeg::FrameProgressRegistry>,
+    ),
+    String,
+> {
     let concrete = std::sync::Arc::new(ffmpeg::FFmpegBackend::with_authorized_manifest(
         discovered, manifest,
     )?);
+    let progress = concrete.frame_progress();
     let backend: std::sync::Arc<dyn crate::contracts::backend::MediaBackend> = concrete.clone();
     let inspector: std::sync::Arc<dyn crate::contracts::backend::BackendProcessInspector> =
         concrete;
-    Ok((backend, inspector))
+    Ok(((backend, inspector), progress))
 }
 
 /// RF-SRC-RTMP-02 TG-2: manifest-free process backend twin views. The
@@ -46,12 +55,16 @@ pub(crate) fn build_process_backend_with_manifest(
 /// DeviceBindingManifest and performs no device discovery, so it builds the
 /// same concrete backend through this neutral surface instead.
 #[cfg(feature = "ffmpeg-backend")]
-pub(crate) fn build_process_backend() -> crate::contracts::backend::BackendWithInspector {
+pub(crate) fn build_process_backend() -> (
+    crate::contracts::backend::BackendWithInspector,
+    std::sync::Arc<ffmpeg::FrameProgressRegistry>,
+) {
     let concrete = std::sync::Arc::new(ffmpeg::FFmpegBackend::new());
+    let progress = concrete.frame_progress();
     let backend: std::sync::Arc<dyn crate::contracts::backend::MediaBackend> = concrete.clone();
     let inspector: std::sync::Arc<dyn crate::contracts::backend::BackendProcessInspector> =
         concrete;
-    (backend, inspector)
+    ((backend, inspector), progress)
 }
 pub mod gstreamer;
 #[cfg(feature = "mock")]

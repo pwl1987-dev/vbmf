@@ -194,8 +194,11 @@ pub struct FfmpegSupervisorFactory {
     leases: Arc<crate::lease::InMemoryLeaseManager>,
     events: Arc<dyn crate::events::RuntimeEventSink>,
     /// P1-5b: FFmpeg HLS 输出目录（组合根从 PrototypeOutputConfig 传入）。
-    /// 仅当会话 materialize 出 HLS 输出时挂载证据探针；RTMP 输出无本地产物。
+    /// HLS 输出会话优先用落盘分片作证据。
     hls_evidence_dir: Option<String>,
+    /// P1-5c: per-pipeline `-progress` frame counters — RTMP/无产物输出的
+    /// 会话用它作 SignalVerified 证据。
+    frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
 }
 
 #[cfg(feature = "ffmpeg-backend")]
@@ -206,6 +209,7 @@ impl FfmpegSupervisorFactory {
         leases: Arc<crate::lease::InMemoryLeaseManager>,
         events: Arc<dyn crate::events::RuntimeEventSink>,
         hls_evidence_dir: Option<String>,
+        frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
     ) -> Self {
         Self {
             backend,
@@ -213,6 +217,7 @@ impl FfmpegSupervisorFactory {
             leases,
             events,
             hls_evidence_dir,
+            frame_progress,
         }
     }
 }
@@ -291,8 +296,9 @@ impl SessionSupervisorFactory for FfmpegSupervisorFactory {
             Uuid,
             String,
         )> = None;
+        let mut first_handle: Option<crate::pipeline::PipelineHandle> = None;
         for (index, target) in targets.into_iter().enumerate() {
-            let (monitor, lease_key, identity, owner) = match target {
+            let (monitor, lease_key, identity, owner, handle) = match target {
                 FfmpegTarget::Device {
                     handle,
                     device_id,
@@ -306,7 +312,13 @@ impl SessionSupervisorFactory for FfmpegSupervisorFactory {
                         self.leases.clone(),
                         owner.clone(),
                     );
-                    (monitor, LeaseKey::Device(device_id), device_id, owner)
+                    (
+                        monitor,
+                        LeaseKey::Device(device_id),
+                        device_id,
+                        owner,
+                        handle,
+                    )
                 }
                 FfmpegTarget::Network {
                     handle,
@@ -322,42 +334,68 @@ impl SessionSupervisorFactory for FfmpegSupervisorFactory {
                         resources.clone(),
                         owner.clone(),
                     );
-                    (monitor, LeaseKey::Network(source_id), source_id.0, owner)
+                    (
+                        monitor,
+                        LeaseKey::Network(source_id),
+                        source_id.0,
+                        owner,
+                        handle,
+                    )
                 }
             };
             if index == 0 {
                 first_monitor = Some((monitor.clone(), lease_key, identity, owner));
+                first_handle = Some(handle);
             }
             hooks.push(monitor as Arc<dyn SessionStopHook>);
         }
-        // P1-5b: HLS 输出证据 → SignalVerified（真实落盘分片，见 hls_evidence）。
-        if session.outputs.iter().any(|kind| kind == "hls") {
-            match (&self.hls_evidence_dir, first_monitor) {
-                (Some(dir), Some((monitor, key, identity, owner))) => {
-                    if multi_input {
-                        tracing::warn!(
-                            session = %session.session_id.0,
-                            "multi-input session with HLS output: evidence probe attached to first input only (segment ownership cannot be attributed)"
-                        );
-                    }
-                    let probe = crate::hls_evidence::spawn(
-                        dir.clone(),
-                        identity,
-                        key,
-                        owner,
-                        self.leases.clone(),
-                        monitor,
-                        self.events.clone(),
+        // P1-5b/c: 输出证据 → SignalVerified。HLS 输出优先用落盘分片；
+        // 其余（RTMP 输出 / 无本地产物）用 ffmpeg `-progress` 帧计数。
+        if let Some((monitor, key, identity, owner)) = first_monitor {
+            let hls_output = session.outputs.iter().any(|kind| kind == "hls");
+            let use_segments = hls_output && self.hls_evidence_dir.is_some();
+            let source: Box<dyn crate::output_evidence::EvidenceSource> = if use_segments {
+                Box::new(crate::output_evidence::SegmentEvidence::new(
+                    self.hls_evidence_dir
+                        .as_ref()
+                        .expect("checked above")
+                        .clone(),
+                ))
+            } else {
+                if hls_output {
+                    tracing::warn!(
+                        session = %session.session_id.0,
+                        "HLS output materialized but no HLS evidence dir configured; falling back to ffmpeg frame progress"
                     );
-                    // 先停证据探针，再停 monitor/backend。
-                    hooks.insert(0, probe as Arc<dyn SessionStopHook>);
                 }
-                (None, _) => tracing::warn!(
+                Box::new(crate::output_evidence::FrameProgressEvidence::new(
+                    self.frame_progress.clone(),
+                    first_handle.expect("first target has a handle"),
+                    crate::output_evidence::FRAME_EVIDENCE_MIN,
+                ))
+            };
+            if multi_input {
+                tracing::warn!(
                     session = %session.session_id.0,
-                    "HLS output materialized but no HLS evidence dir configured; SignalVerified evidence unavailable"
-                ),
-                (_, None) => {}
+                    "multi-input session with evidence probe: attached to the first input only (output ownership cannot be attributed)"
+                );
             }
+            let probe = crate::output_evidence::spawn(
+                if use_segments {
+                    "hls-segment"
+                } else {
+                    "ffmpeg-frames"
+                },
+                identity,
+                key,
+                owner,
+                self.leases.clone(),
+                monitor,
+                self.events.clone(),
+                source,
+            );
+            // 先停证据探针，再停 monitor/backend。
+            hooks.insert(0, probe as Arc<dyn SessionStopHook>);
         }
         Ok(Some(Arc::new(CompositeStopHook::new(hooks))))
     }
