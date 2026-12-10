@@ -157,7 +157,8 @@ fn main() {
                         *agent_state.lock().unwrap() = media_agent::health::AgentState::Capturing;
                         // 复用生产 ingest watchdog, 完整推导 A1-A4/B1-B4/C1-C4;
                         // 自测源稳定出帧 → pass() 达成即打印 "MEDIA-RT-01: A+B+C 全过".
-                        spawn_ingest_watchdog(
+                        // 自测无租约/无会话 stop 钩子：句柄不注册（线程按进程生命周期运行）。
+                        let _ = spawn_ingest_watchdog(
                             ctrl,
                             h,
                             Uuid::nil(),
@@ -166,6 +167,7 @@ fn main() {
                             agent_state.clone(),
                             event_sink.clone(),
                             event_intake.clone(),
+                            "selftest".into(),
                         );
                     }
                     Err(e) => tracing::error!(error = %e, "MEDIA-RT-01 self-test 启动失败"),
@@ -632,17 +634,29 @@ fn main() {
                                         )
                                     })
                                 {
-                                    if let Some(h) = mgr.status(&sid).and_then(|s| s.pipeline) {
-                                        spawn_ingest_watchdog(
-                                            ctrl,
-                                            h,
-                                            dev_uuid,
-                                            sup.clone(),
-                                            lm.clone(),
-                                            agent_state.clone(),
-                                            event_sink.clone(),
-                                            event_intake.clone(),
-                                        );
+                                    if let Some(status) = mgr.status(&sid) {
+                                        if let Some(h) = status.pipeline {
+                                            let owner = status
+                                                .leases
+                                                .iter()
+                                                .find(|l| l.device_id == dev_uuid)
+                                                .map(|l| l.owner.clone())
+                                                .unwrap_or_else(|| sid.to_string());
+                                            let watchdog = spawn_ingest_watchdog(
+                                                ctrl,
+                                                h,
+                                                dev_uuid,
+                                                sup.clone(),
+                                                lm.clone(),
+                                                agent_state.clone(),
+                                                event_sink.clone(),
+                                                event_intake.clone(),
+                                                owner,
+                                            );
+                                            // 诊断路径同样把监督体纳入 stop 生命周期
+                                            // （stop 先 join watchdog，再拆管线）。
+                                            mgr.register_stop_hook(&sid, watchdog);
+                                        }
                                     }
                                 }
                                 // tick 驱动 lease 续期/预留过期 (无后台定时器, 借常驻线程节拍)。
@@ -680,15 +694,26 @@ fn main() {
                 // Production: manifest 已在上校验 (缺失/无效 → 失败闭合已记录), 不自动启动任何媒体管线.
                 #[cfg(feature = "gstreamer-backend")]
                 {
-                    // 02-I P0-1 + RCE-01A: 生产组合根就绪——SessionManager 已构造
-                    // （PortRegistry 一等消费: registry→ResourceRegistry→preflight）;
-                    // mgr 常驻（tick 线程持有——lease 房务, 零媒体启动）; 查询/命令
-                    // 面经 internal Runtime Control (/internal/v1/agent) 暴露;
-                    // prototype /api/v1/* 维持生产 503 契约。
-                    let (mgr, _ctrl, _media_tap_port, _bridge_observation) = composition;
+                    let (mgr, ctrl, _media_tap_port, _bridge_observation) = composition;
+                    // P0-3 生产监督接线（2026-12-10）：生产命令面（internal Runtime
+                    // Control → CommandIdempotency → SessionManager）此前只启动管线，
+                    // 不创建任何 watchdog/monitor——源故障后无人 observe/recover，
+                    // 会话永远 Running、租约每 5s 续期。此处注入组合根工厂：每个成功
+                    // start 的 Device 会话在 Starting 阶段创建 ingest watchdog，并作为
+                    // SessionStopHook 在 stop/close 时先 join、再拆管线/释放租约。
+                    mgr.set_supervisor_factory(std::sync::Arc::new(
+                        media_agent::session_supervision::GstSupervisorFactory::new(
+                            ctrl,
+                            world.supervisor.clone(),
+                            world.lease_manager.clone(),
+                            agent_state.clone(),
+                            event_sink.clone(),
+                            event_intake.clone(),
+                        ),
+                    ));
                     internal_mgr = Some(mgr.clone());
                     tracing::info!(
-                        "production composition root ready: PortRegistry→ResourceRegistry→bundle→SessionManager 已构造 (零媒体启动), 会话命令经 internal Runtime Control (/internal/v1/agent) 显式触发"
+                        "production composition root ready: PortRegistry→ResourceRegistry→bundle→SessionManager 已构造 (零媒体启动), 会话命令经 internal Runtime Control (/internal/v1/agent) 显式触发; 生产监督工厂已接线 (start → ingest watchdog, stop hook 先 join)"
                     );
                     std::thread::spawn(move || loop {
                         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -698,11 +723,20 @@ fn main() {
                 #[cfg(feature = "ffmpeg-backend")]
                 {
                     let mgr = ffmpeg_composition.manager.clone();
+                    // P0-3: FFmpeg 生产会话同样必须有失败恢复监督（Device →
+                    // recovery_monitor::spawn；Network → spawn_network）。
+                    mgr.set_supervisor_factory(std::sync::Arc::new(
+                        media_agent::session_supervision::FfmpegSupervisorFactory::new(
+                            ffmpeg_composition.backend.clone(),
+                            world.supervisor.clone(),
+                            world.lease_manager.clone(),
+                        ),
+                    ));
                     internal_mgr = Some(ffmpeg_composition.manager.clone());
                     tracing::info!(
                         authorized_devices = ffmpeg_composition.authorizations.len(),
                         authorized_ports = ffmpeg_composition.registry.input_ports().len(),
-                        "RF-FF-01E production FFmpeg composition ready: authorized PortRegistry→ResourceRegistry→SessionManager→FFmpeg MediaBackend (零媒体启动; 会话命令经 internal Runtime Control /internal/v1/agent)"
+                        "RF-FF-01E production FFmpeg composition ready: authorized PortRegistry→ResourceRegistry→SessionManager→FFmpeg MediaBackend (零媒体启动; 会话命令经 internal Runtime Control /internal/v1/agent); 生产监督工厂已接线 (Device/Network recovery monitor)"
                     );
                     std::thread::spawn(move || loop {
                         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -849,9 +883,21 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
             std::process::exit(2);
         });
     let authorized_sources = composition.binding.authorized_sources().len();
+    // P0-3 生产监督接线：Network-only 生产命令面同样不能“只启动、不恢复”。
+    // 每个 RTMP 会话的 Network lease + registry claim 由 recovery_monitor
+    // 在 recover 前按 (key, owner) 重校验；stop hook 先 join 再释放监听端口。
+    composition
+        .manager
+        .set_supervisor_factory(std::sync::Arc::new(
+            media_agent::session_supervision::FfmpegSupervisorFactory::new(
+                composition.backend.clone(),
+                composition.supervisor.clone(),
+                composition.lease_manager.clone(),
+            ),
+        ));
     tracing::info!(
         authorized_sources,
-        "network-only production composition ready: NetworkSourceBinding → Network Resources → SessionManager → FFmpeg MediaBackend (no device discovery, no device binding manifest, no device leases, no DeckLink, zero media started)"
+        "network-only production composition ready: NetworkSourceBinding → Network Resources → SessionManager → FFmpeg MediaBackend (no device discovery, no device binding manifest, no device leases, no DeckLink, zero media started); 生产监督工厂已接线 (RTMP recovery monitor, owner-aware)"
     );
     *agent_state.lock().unwrap() = media_agent::health::AgentState::Ready;
 

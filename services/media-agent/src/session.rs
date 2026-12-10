@@ -275,6 +275,26 @@ pub trait SessionStopHook: Send + Sync {
     fn on_session_stopping(&self, id: &SessionId) -> Result<(), String>;
 }
 
+/// P0 生产监督接线缝（2026-12-10 复核）: SessionManager 仍是唯一生命周期
+/// owner，但不理解 GStreamer/FFmpeg。组合根注入本工厂后，`start()` 在管线
+/// 已 start、会话仍处 `Starting`（此阶段 `stop()` 尚不能并发进入）时创建
+/// 监督体（ingest watchdog / recovery monitor），并把返回的 stop hook 与
+/// 会话绑定。
+///
+/// 契约:
+/// - **每个成功 start 恰好调用一次**；失败 = start 失败并走既有逆序回滚
+///   （绝不允许“管线在跑、无人监督”的会话进入 Running）；
+/// - 监督体必须在返回前完成自检；返回的 hook 在 `SessionManager::stop`
+///   中先于 `backend.stop` 调用（先停监督，再拆管线/释放租约）；
+/// - `resources` 是 manager 的同一实例，仅供网络源 claim 重校验只读使用。
+pub trait SessionSupervisorFactory: Send + Sync {
+    fn spawn(
+        &self,
+        session: &MediaSession,
+        resources: &SharedResourceRegistry,
+    ) -> Result<Option<Arc<dyn SessionStopHook>>, String>;
+}
+
 /// Runtime Session Manager — **Session 唯一创建者/销毁者** (模型 §4.1)。
 ///
 /// **0.7C-6 D8 解耦**: 事件经注入的 `RuntimeEventSink` 直连组合根唯一
@@ -304,6 +324,8 @@ pub struct SessionManager {
     tuning: SessionTuning,
     sessions: Mutex<HashMap<SessionId, SessionInner>>,
     events: Arc<dyn RuntimeEventSink>,
+    /// P0 生产监督工厂（组合根注入; None = 诊断/自测路径保持既有手工接线）。
+    supervision_factory: Mutex<Option<Arc<dyn SessionSupervisorFactory>>>,
     /// D14: 观察序号起点 1（0 = absent 保留给 serde default）; 每次 runtime_state() 递增。
     observation_revision: std::sync::atomic::AtomicU64,
     /// D14: 观察谱系（构造一次 UUIDv4; 重启换新 → (lineage, revision) 进程内全序）。
@@ -341,6 +363,7 @@ impl SessionManager {
             tuning,
             sessions: Mutex::new(HashMap::new()),
             events,
+            supervision_factory: Mutex::new(None),
             observation_revision: std::sync::atomic::AtomicU64::new(1),
             observation_lineage: uuid::Uuid::new_v4(),
         }
@@ -355,6 +378,12 @@ impl SessionManager {
     /// 第八轮终裁 E-4）。组合根在 program 装配后接线。
     pub fn register_stop_hook(&self, id: &SessionId, hook: std::sync::Arc<dyn SessionStopHook>) {
         self.stop_hooks.lock().unwrap().insert(*id, hook);
+    }
+
+    /// 组合根注入生产监督工厂（诊断路径不注入 = 既有手工接线零变化）。
+    /// 必须在控制面开始接单前调用；重复注入以后者为准。
+    pub fn set_supervisor_factory(&self, factory: Arc<dyn SessionSupervisorFactory>) {
+        *self.supervision_factory.lock().unwrap() = Some(factory);
     }
 
     /// 回归测试锚（E-5: Released 后条目移除的可观测性）。
@@ -669,6 +698,23 @@ impl SessionManager {
             ));
         }
 
+        // 2026-12-10（租约 owner 代际）：新 owner 拿到租约 = 新监督代际。
+        // 清掉同设备/同源上一代残留的 attempts/ManualRequired——上一代的监督
+        // 线程由 stop hook 先 join（owner 校验保证它不会清掉本代预算）。
+        // 不清预算会让新会话继承旧的 Escalate 状态（watchdog 永不 recover）。
+        {
+            let mut sup = self.sup.lock().unwrap();
+            for l in &leases {
+                sup.register(l.device_id);
+            }
+            for l in &runtime_leases {
+                match l.key {
+                    LeaseKey::Device(device_id) => sup.register(device_id),
+                    LeaseKey::Network(source_id) => sup.register(source_id.0),
+                }
+            }
+        }
+
         self.set_phase(session_id, SessionPhase::Leased)?;
         Ok(())
     }
@@ -868,8 +914,38 @@ impl SessionManager {
             inner.session.inputs = inputs;
             inner.session.health.last_ok_at = Some(Self::now_ms() as i64);
         }
+        // 2026-12-10 (P0-3 生产监督接线): 管线已 start、相位仍 Starting——
+        // `stop()` 在该相位被白名单拒绝，因此这里是唯一不存在并发 stop 的窗口。
+        // 组合根注入工厂时在此创建监督体并绑定 stop hook；工厂失败 = start
+        // 失败（绝不发布“管线在跑、无人监督”的 Running；沿用同一逆序回滚）。
+        let factory = self.supervision_factory.lock().unwrap().clone();
+        let supervision = match factory {
+            Some(factory) => {
+                let snapshot = self.status(id).ok_or(SessionError::UnknownSession(*id))?;
+                match factory.spawn(&snapshot, &self.resources) {
+                    Ok(hook) => hook,
+                    Err(reason) => {
+                        let reason = format!("supervision spawn: {reason}");
+                        self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                        if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                            inner.session.pipeline = None;
+                            inner.session.inputs.clear();
+                        }
+                        return Err(SessionError::BackendUnavailable(reason));
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(hook) = &supervision {
+            self.stop_hooks.lock().unwrap().insert(*id, hook.clone());
+        }
         // P0-2: 粗态/相位经白名单守卫迁移 (Starting → Running)。
         if let Err(e) = self.set_phase(id, SessionPhase::Running) {
+            if let Some(hook) = &supervision {
+                let _ = hook.on_session_stopping(id);
+            }
+            self.stop_hooks.lock().unwrap().remove(id);
             let reason = format!("publish running: {e}");
             self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
             // 失败会话不得投影出活动输入（句柄已由 journal 逆序 stop）。
@@ -1181,9 +1257,17 @@ impl SessionManager {
             .collect();
         for (sid, _holder, phase) in holders {
             // (a) 续期: 锁内判定窗口, 锁外 renew, 成功后回写会话副本 (快照与租约表一致)。
+            // 2026-12-10 复核：Starting/Stopping 也必须在册。start 可合法超过 TTL
+            // （GStreamer device 争用/状态切换），stop 可能在 hook/backend.stop 上
+            // 阻塞；这两个窗口都不续租 = tick 停顿或慢启动时租约先过期，另一端
+            // acquire 成功后与仍在运行的管线双采。租约只在 Released 前有效。
             if matches!(
                 phase,
-                SessionPhase::Leased | SessionPhase::Binding | SessionPhase::Running
+                SessionPhase::Leased
+                    | SessionPhase::Binding
+                    | SessionPhase::Starting
+                    | SessionPhase::Running
+                    | SessionPhase::Stopping
             ) {
                 // P0-1: 多设备会话 — 逐台租约判定续期窗口并回写会话副本。
                 let targets: Vec<(Uuid, String)> = self
@@ -3388,6 +3472,269 @@ mod tests {
         assert_eq!(spy_b.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(*spy_b.seen.lock().unwrap(), vec![sid_b]);
         assert_eq!(mgr.stop_hooks_len(), 0, "全停后关联表清空（零引用残留）");
+    }
+
+    #[test]
+    fn session_rt_01_supervisor_factory_spawns_in_starting_and_stop_hook_runs_first() {
+        // P0-3: 生产监督体必须在 start 的 Starting 窗口创建（该相位 stop 被
+        // 白名单拒绝 ⇒ 不会与并发 stop 竞态），且 stop hook 必须先于
+        // backend.stop 执行（先停监督，再拆管线/释放租约）。
+        struct HookOrderBackend {
+            hook_called: Arc<AtomicBool>,
+            expect_hook_first: bool,
+            stops: AtomicU64,
+            instances: AtomicU64,
+        }
+        impl MediaBackend for HookOrderBackend {
+            fn instantiate(
+                &self,
+                _plan: &crate::pipeline::PipelinePlan,
+            ) -> Result<PipelineHandle, crate::pipeline::PipelineError> {
+                let n = self.instances.fetch_add(1, Ordering::SeqCst);
+                Ok(PipelineHandle(300 + n))
+            }
+            fn start(
+                &self,
+                _handle: &PipelineHandle,
+            ) -> Result<(), crate::pipeline::PipelineError> {
+                Ok(())
+            }
+            fn stop(&self, _handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
+                if self.expect_hook_first {
+                    assert!(
+                        self.hook_called.load(Ordering::SeqCst),
+                        "backend.stop 必须在 stop hook 之后执行"
+                    );
+                }
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn recover(
+                &self,
+                _handle: &PipelineHandle,
+            ) -> Result<(), crate::pipeline::PipelineError> {
+                Ok(())
+            }
+            fn observe(
+                &self,
+                _handle: &PipelineHandle,
+            ) -> Vec<crate::pipeline_events::PipelineBusEvent> {
+                Vec::new()
+            }
+        }
+
+        struct MarkerHook {
+            called: Arc<AtomicBool>,
+        }
+        impl SessionStopHook for MarkerHook {
+            fn on_session_stopping(&self, _id: &SessionId) -> Result<(), String> {
+                self.called.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct SpyFactory {
+            phase_seen: Arc<Mutex<Option<SessionPhase>>>,
+            hook_called: Arc<AtomicBool>,
+            fail: bool,
+        }
+        impl SessionSupervisorFactory for SpyFactory {
+            fn spawn(
+                &self,
+                session: &MediaSession,
+                _resources: &SharedResourceRegistry,
+            ) -> Result<Option<Arc<dyn SessionStopHook>>, String> {
+                *self.phase_seen.lock().unwrap() = Some(session.phase);
+                if self.fail {
+                    return Err("injected supervision failure".into());
+                }
+                Ok(Some(Arc::new(MarkerHook {
+                    called: self.hook_called.clone(),
+                })))
+            }
+        }
+
+        let devices = mock_devices();
+        let lm = Arc::new(InMemoryLm::new());
+        let hook_called = Arc::new(AtomicBool::new(false));
+        let backend = Arc::new(HookOrderBackend {
+            hook_called: hook_called.clone(),
+            expect_hook_first: true,
+            stops: AtomicU64::new(0),
+            instances: AtomicU64::new(0),
+        });
+        let mgr = manager_with(
+            backend.clone(),
+            &devices,
+            lm.clone(),
+            SessionTuning::default(),
+        );
+        let phase_seen = Arc::new(Mutex::new(None));
+        mgr.set_supervisor_factory(Arc::new(SpyFactory {
+            phase_seen: phase_seen.clone(),
+            hook_called: hook_called.clone(),
+            fail: false,
+        }));
+
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        mgr.start(&sid).expect("start");
+        assert_eq!(
+            *phase_seen.lock().unwrap(),
+            Some(SessionPhase::Starting),
+            "监督工厂只能在 Starting 窗口创建（无并发 stop 竞态）"
+        );
+        assert_eq!(mgr.status(&sid).unwrap().phase, SessionPhase::Running);
+        assert_eq!(mgr.stop_hooks_len(), 1, "工厂 hook 已与会话绑定");
+
+        mgr.stop(&sid).expect("stop");
+        assert!(hook_called.load(Ordering::SeqCst), "stop 必须调用监督 hook");
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(mgr.stop_hooks_len(), 0, "stop 后 hook 条目移除");
+    }
+
+    #[test]
+    fn session_rt_01_supervisor_factory_failure_rolls_back_start() {
+        // 无监督 = 不发布 Running：工厂失败必须走既有逆序回滚（停管线、
+        // 释放 allocation/lease），会话落 StartFailed，绝不留下孤儿。
+        struct FailFactory;
+        impl SessionSupervisorFactory for FailFactory {
+            fn spawn(
+                &self,
+                _session: &MediaSession,
+                _resources: &SharedResourceRegistry,
+            ) -> Result<Option<Arc<dyn SessionStopHook>>, String> {
+                Err("injected supervision failure".into())
+            }
+        }
+
+        let devices = mock_devices();
+        let lm = Arc::new(InMemoryLm::new());
+        let backend = FailingBackend::new(FailAt::Never);
+        let mgr = manager_with(
+            backend.clone(),
+            &devices,
+            lm.clone(),
+            SessionTuning::default(),
+        );
+        mgr.set_supervisor_factory(Arc::new(FailFactory));
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        let error = mgr.start(&sid).expect_err("start must fail closed");
+        assert!(
+            matches!(error, SessionError::BackendUnavailable(ref reason) if reason.contains("supervision")),
+            "unexpected error: {error}"
+        );
+        let status = mgr.status(&sid).expect("session remains for close");
+        assert_eq!(status.phase, SessionPhase::StartFailed);
+        assert!(status.pipeline.is_none(), "失败会话不得投影活动管线");
+        assert!(status.inputs.is_empty());
+        assert!(
+            !lm.is_valid(&devices[0].device_id),
+            "工厂失败回滚必须释放租约"
+        );
+        assert_eq!(
+            backend.stops.load(Ordering::SeqCst),
+            1,
+            "已 start 的管线必须被逆序回滚停止"
+        );
+        assert_eq!(mgr.stop_hooks_len(), 0, "失败路径不得留下 hook 条目");
+    }
+
+    #[test]
+    fn session_rt_01_tick_renews_lease_while_start_is_in_flight() {
+        // 2026-12-10: Starting 必须在续租相位内。start 可合法超过 TTL
+        // （设备争用/慢状态切换），不续租会让 lease 先过期并被 health()
+        // 清扫，另一端 acquire 成功后与仍在启动的管线双采。
+        use std::sync::Condvar;
+
+        struct BlockingStartBackend {
+            started: Arc<(Mutex<bool>, Condvar)>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl MediaBackend for BlockingStartBackend {
+            fn instantiate(
+                &self,
+                _plan: &crate::pipeline::PipelinePlan,
+            ) -> Result<PipelineHandle, crate::pipeline::PipelineError> {
+                Ok(PipelineHandle(400))
+            }
+            fn start(
+                &self,
+                _handle: &PipelineHandle,
+            ) -> Result<(), crate::pipeline::PipelineError> {
+                {
+                    let mut started = self.started.0.lock().unwrap();
+                    *started = true;
+                    self.started.1.notify_all();
+                }
+                let mut released = self.release.0.lock().unwrap();
+                while !*released {
+                    released = self.release.1.wait(released).unwrap();
+                }
+                Ok(())
+            }
+            fn stop(&self, _handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
+                Ok(())
+            }
+            fn recover(
+                &self,
+                _handle: &PipelineHandle,
+            ) -> Result<(), crate::pipeline::PipelineError> {
+                Ok(())
+            }
+            fn observe(
+                &self,
+                _handle: &PipelineHandle,
+            ) -> Vec<crate::pipeline_events::PipelineBusEvent> {
+                Vec::new()
+            }
+        }
+
+        let devices = mock_devices();
+        let device_id = devices[0].device_id;
+        let lm = Arc::new(InMemoryLm::new());
+        let backend = Arc::new(BlockingStartBackend {
+            started: Arc::new((Mutex::new(false), Condvar::new())),
+            release: Arc::new((Mutex::new(false), Condvar::new())),
+        });
+        let tuning = SessionTuning {
+            default_lease_ttl: Duration::from_millis(300),
+            lease_renew_window: Duration::from_millis(250),
+            ..SessionTuning::default()
+        };
+        let mgr = Arc::new(manager_with(backend.clone(), &devices, lm.clone(), tuning));
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        let runner = {
+            let mgr = mgr.clone();
+            std::thread::spawn(move || mgr.start(&sid))
+        };
+        {
+            let (lock, wake) = &*backend.started;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = wake.wait(started).unwrap();
+            }
+        }
+        assert_eq!(
+            mgr.status(&sid).unwrap().phase,
+            SessionPhase::Starting,
+            "start 已进入 Starting"
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            !lm.is_valid(&device_id),
+            "前置: 超过 TTL 后租约已过期（尚未被清扫）"
+        );
+        mgr.tick();
+        assert!(
+            lm.is_valid(&device_id),
+            "Starting 会话的租约必须在 tick 中续期（否则与仍在启动的管线双采）"
+        );
+        {
+            let (lock, wake) = &*backend.release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        runner.join().unwrap().expect("start completes");
+        mgr.stop(&sid).expect("stop");
     }
 
     #[test]

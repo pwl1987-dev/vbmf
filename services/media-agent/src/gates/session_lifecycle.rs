@@ -165,17 +165,27 @@ pub fn run(
                         // 回声谓词 全部走生产代码。device_uuid 与 IdentityResolved 的
                         // device_id 同源 (first_id 解析), 保证回声归属匹配。
                         let gate_dev_uuid = Uuid::parse_str(&first_id).unwrap_or(Uuid::nil());
-                        if let Some(h) = mgr.status(&sid).and_then(|s| s.pipeline) {
-                            crate::watchdog::spawn_ingest_watchdog(
-                                ctrl,
-                                h,
-                                gate_dev_uuid,
-                                sup.clone(),
-                                lm.clone(),
-                                agent_state.clone(),
-                                event_sink.clone(),
-                                event_intake.clone(),
-                            );
+                        if let Some(status) = mgr.status(&sid) {
+                            if let Some(h) = status.pipeline {
+                                let owner = status
+                                    .leases
+                                    .iter()
+                                    .find(|l| l.device_id == gate_dev_uuid)
+                                    .map(|l| l.owner.clone())
+                                    .unwrap_or_else(|| sid.to_string());
+                                let watchdog = crate::watchdog::spawn_ingest_watchdog(
+                                    ctrl,
+                                    h,
+                                    gate_dev_uuid,
+                                    sup.clone(),
+                                    lm.clone(),
+                                    agent_state.clone(),
+                                    event_sink.clone(),
+                                    event_intake.clone(),
+                                    owner,
+                                );
+                                mgr.register_stop_hook(&sid, watchdog);
+                            }
                         }
                         // P0-7D-4.3 (E5): 生产同款 5s tick 线程 — 真实驱动 lease 续期 /
                         // 预留过期 (expire_due → ResourceReservationExpired)。

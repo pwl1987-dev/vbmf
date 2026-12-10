@@ -25,6 +25,13 @@ pub(crate) fn health_arc(handle: &PipelineHandle) -> Option<Arc<Mutex<PipelineHe
     HEALTH_ARCS.lock().unwrap().get(handle).cloned()
 }
 
+/// 是否还有**其他**管线健康条目（会话 stop hook 判定“最后一个会话退出”）。
+/// 只在同一个全局 registry 锁内扫描 key，不触碰 per-pipeline mutex。
+#[allow(dead_code)]
+pub(crate) fn other_health_exists(handle: &PipelineHandle) -> bool {
+    HEALTH_ARCS.lock().unwrap().keys().any(|h| h != handle)
+}
+
 /// 读取管线健康快照 (监控 API 用). 在部分 feature 组合下无调用点 (main 的 health endpoint
 /// 经 cfg 门控), 故允许 dead_code; 与迁移前 `controller.rs` 模块级 `#![allow(dead_code)]` 一致.
 #[allow(dead_code)]

@@ -1,0 +1,309 @@
+//! Production supervision wiring (P0-3, 2026-12-10).
+//!
+//! The SessionManager owns the lifecycle; these factories are injected by the
+//! composition root and translate a just-started `MediaSession` into the
+//! backend-specific supervision object:
+//!
+//! * GStreamer device sessions → one `spawn_ingest_watchdog` (health +
+//!   acceptance + SignalVerified evidence + Supervisor recovery);
+//! * FFmpeg device sessions → one backend-neutral `recovery_monitor::spawn`;
+//! * FFmpeg network (RTMP) sessions → `recovery_monitor::spawn_network`
+//!   (typed lease + registry-claim revalidation).
+//!
+//! Every monitor receives the **exact lease owner** recorded by
+//! `SessionManager::create`; before recovery it revalidates `(key, owner)`, so
+//! a stale generation can never recover its old handle after another session
+//! acquired the device/source.
+//!
+//! Fail-closed rules:
+//! * no lease owner for an input ⇒ start fails (never an unsupervised Running);
+//! * GStreamer multi-input production sessions are rejected here until the
+//!   group watchdog/program graph is wired in production (diagnostic dual-input
+//!   keeps its dedicated composition-root path).
+
+use std::sync::Arc;
+
+#[cfg(any(
+    all(feature = "bmd-provider", feature = "gstreamer-backend"),
+    feature = "ffmpeg-backend"
+))]
+use crate::session::{MediaSession, SessionSupervisorFactory};
+use crate::session::{SessionId, SessionStopHook};
+#[cfg(any(
+    all(feature = "bmd-provider", feature = "gstreamer-backend"),
+    feature = "ffmpeg-backend"
+))]
+use crate::source::{LeaseKey, SourceRef};
+#[cfg(any(
+    all(feature = "bmd-provider", feature = "gstreamer-backend"),
+    feature = "ffmpeg-backend"
+))]
+use uuid::Uuid;
+
+/// Stop hooks are session-scoped; several monitors can belong to one session
+/// (e.g. two FFmpeg inputs). One failing hook must not skip the others, but the
+/// first error is still reported to the SessionManager log.
+pub struct CompositeStopHook {
+    hooks: Vec<Arc<dyn SessionStopHook>>,
+}
+
+impl CompositeStopHook {
+    pub fn new(hooks: Vec<Arc<dyn SessionStopHook>>) -> Self {
+        Self { hooks }
+    }
+}
+
+impl SessionStopHook for CompositeStopHook {
+    fn on_session_stopping(&self, id: &SessionId) -> Result<(), String> {
+        let mut first_error = None;
+        for hook in &self.hooks {
+            if let Err(error) = hook.on_session_stopping(id) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(any(
+    all(feature = "bmd-provider", feature = "gstreamer-backend"),
+    feature = "ffmpeg-backend"
+))]
+fn device_lease_owner(session: &MediaSession, device_id: Uuid) -> Result<String, String> {
+    session
+        .leases
+        .iter()
+        .find(|lease| lease.device_id == device_id)
+        .map(|lease| lease.owner.clone())
+        .ok_or_else(|| format!("no device lease recorded for {device_id}"))
+}
+
+#[cfg(any(
+    all(feature = "bmd-provider", feature = "gstreamer-backend"),
+    feature = "ffmpeg-backend"
+))]
+fn network_lease_owner(
+    session: &MediaSession,
+    source_id: crate::source::NetworkSourceId,
+) -> Result<String, String> {
+    session
+        .runtime_leases
+        .iter()
+        .find(|lease| lease.key == LeaseKey::Network(source_id))
+        .map(|lease| lease.owner.clone())
+        .ok_or_else(|| format!("no network lease recorded for {}", source_id.0))
+}
+
+// ── GStreamer device plane ───────────────────────────────────────────────────
+
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+pub struct GstSupervisorFactory {
+    backend: Arc<dyn crate::contracts::backend::MediaBackend>,
+    supervisor: Arc<std::sync::Mutex<crate::supervisor::Supervisor>>,
+    leases: Arc<crate::lease::InMemoryLeaseManager>,
+    agent_state: Arc<std::sync::Mutex<crate::health::AgentState>>,
+    events: Arc<dyn crate::events::RuntimeEventSink>,
+    intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
+}
+
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+impl GstSupervisorFactory {
+    pub fn new(
+        backend: Arc<dyn crate::contracts::backend::MediaBackend>,
+        supervisor: Arc<std::sync::Mutex<crate::supervisor::Supervisor>>,
+        leases: Arc<crate::lease::InMemoryLeaseManager>,
+        agent_state: Arc<std::sync::Mutex<crate::health::AgentState>>,
+        events: Arc<dyn crate::events::RuntimeEventSink>,
+        intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
+    ) -> Self {
+        Self {
+            backend,
+            supervisor,
+            leases,
+            agent_state,
+            events,
+            intake,
+        }
+    }
+}
+
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+impl SessionSupervisorFactory for GstSupervisorFactory {
+    fn spawn(
+        &self,
+        session: &MediaSession,
+        _resources: &crate::resource::SharedResourceRegistry,
+    ) -> Result<Option<Arc<dyn SessionStopHook>>, String> {
+        // The group watchdog + ProgramExecutionRuntime wiring is diagnostic-only
+        // today. A production multi-input session would otherwise get two
+        // independent watchdog threads sharing one global intake/agent state.
+        if session.inputs.len() != 1 {
+            return Err(format!(
+                "gstreamer production supervision supports exactly one input (session {} has {})",
+                session.session_id,
+                session.inputs.len()
+            ));
+        }
+        let input = &session.inputs[0];
+        match input.source_ref {
+            SourceRef::Device(device_id) => {
+                let owner = device_lease_owner(session, device_id)?;
+                if !self
+                    .leases
+                    .is_key_valid_for(&LeaseKey::Device(device_id), &owner)
+                {
+                    return Err(format!(
+                        "device lease {device_id} is not held by the session owner {owner}"
+                    ));
+                }
+                let handle = crate::watchdog::spawn_ingest_watchdog(
+                    self.backend.clone(),
+                    input.handle,
+                    device_id,
+                    self.supervisor.clone(),
+                    self.leases.clone(),
+                    self.agent_state.clone(),
+                    self.events.clone(),
+                    self.intake.clone(),
+                    owner,
+                );
+                Ok(Some(handle as Arc<dyn SessionStopHook>))
+            }
+            SourceRef::Network(_) => Err(
+                "gstreamer build cannot supervise network sources; use the ffmpeg network composition"
+                    .into(),
+            ),
+            // SelfTest is diagnostic-only; production materialization cannot
+            // produce it. Keep it unsupervised rather than inventing a monitor.
+            SourceRef::SelfTest => Ok(None),
+        }
+    }
+}
+
+// ── FFmpeg device + network planes ───────────────────────────────────────────
+
+#[cfg(feature = "ffmpeg-backend")]
+pub struct FfmpegSupervisorFactory {
+    backend: Arc<dyn crate::contracts::backend::MediaBackend>,
+    supervisor: Arc<std::sync::Mutex<crate::supervisor::Supervisor>>,
+    leases: Arc<crate::lease::InMemoryLeaseManager>,
+}
+
+#[cfg(feature = "ffmpeg-backend")]
+impl FfmpegSupervisorFactory {
+    pub fn new(
+        backend: Arc<dyn crate::contracts::backend::MediaBackend>,
+        supervisor: Arc<std::sync::Mutex<crate::supervisor::Supervisor>>,
+        leases: Arc<crate::lease::InMemoryLeaseManager>,
+    ) -> Self {
+        Self {
+            backend,
+            supervisor,
+            leases,
+        }
+    }
+}
+
+#[cfg(feature = "ffmpeg-backend")]
+enum FfmpegTarget {
+    Device {
+        handle: crate::pipeline::PipelineHandle,
+        device_id: Uuid,
+        owner: String,
+    },
+    Network {
+        handle: crate::pipeline::PipelineHandle,
+        source_id: crate::source::NetworkSourceId,
+        owner: String,
+    },
+}
+
+#[cfg(feature = "ffmpeg-backend")]
+impl SessionSupervisorFactory for FfmpegSupervisorFactory {
+    fn spawn(
+        &self,
+        session: &MediaSession,
+        resources: &crate::resource::SharedResourceRegistry,
+    ) -> Result<Option<Arc<dyn SessionStopHook>>, String> {
+        // Validate every input before spawning anything: a failure on input N
+        // must not leave inputs 0..N-1 with orphan monitor threads.
+        let mut targets = Vec::with_capacity(session.inputs.len());
+        for input in &session.inputs {
+            match input.source_ref {
+                SourceRef::Device(device_id) => {
+                    let owner = device_lease_owner(session, device_id)?;
+                    if !self
+                        .leases
+                        .is_key_valid_for(&LeaseKey::Device(device_id), &owner)
+                    {
+                        return Err(format!(
+                            "device lease {device_id} is not held by the session owner {owner}"
+                        ));
+                    }
+                    targets.push(FfmpegTarget::Device {
+                        handle: input.handle,
+                        device_id,
+                        owner,
+                    });
+                }
+                SourceRef::Network(source_id) => {
+                    let owner = network_lease_owner(session, source_id)?;
+                    if !self
+                        .leases
+                        .is_key_valid_for(&LeaseKey::Network(source_id), &owner)
+                    {
+                        return Err(format!(
+                            "network lease is not held by the session owner {owner}"
+                        ));
+                    }
+                    targets.push(FfmpegTarget::Network {
+                        handle: input.handle,
+                        source_id,
+                        owner,
+                    });
+                }
+                SourceRef::SelfTest => {}
+            }
+        }
+        if targets.is_empty() {
+            return Ok(None);
+        }
+        let mut hooks: Vec<Arc<dyn SessionStopHook>> = Vec::with_capacity(targets.len());
+        for target in targets {
+            let monitor = match target {
+                FfmpegTarget::Device {
+                    handle,
+                    device_id,
+                    owner,
+                } => crate::recovery_monitor::spawn(
+                    self.backend.clone(),
+                    handle,
+                    device_id,
+                    self.supervisor.clone(),
+                    self.leases.clone(),
+                    owner,
+                ),
+                FfmpegTarget::Network {
+                    handle,
+                    source_id,
+                    owner,
+                } => crate::recovery_monitor::spawn_network(
+                    self.backend.clone(),
+                    handle,
+                    source_id,
+                    self.supervisor.clone(),
+                    self.leases.clone(),
+                    resources.clone(),
+                    owner,
+                ),
+            };
+            hooks.push(monitor as Arc<dyn SessionStopHook>);
+        }
+        Ok(Some(Arc::new(CompositeStopHook::new(hooks))))
+    }
+}

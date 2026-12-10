@@ -233,12 +233,40 @@ pub fn serve_connection_internal(mut stream: TcpStream, ctx: &InternalControlCon
 /// accept → per-connection std thread + socket 超时（R62/R63 加固形态同
 /// transport::serve_forever: 读 10s/写 30s, 连接并发 ≠ 命令执行并发——
 /// dispatch 串行边界在 CommandIdempotency 既有锁内）。
+///
+/// 2026-12-10 复核：`incoming().flatten()` 会静默丢弃 accept 错误并立即重试
+/// （EMFILE/ENFILE 下 100% CPU 自旋），且无连接上限。改为显式 accept 退避 +
+/// 与 transport 同形态的连接上限（超限直接关闭，不 spawn 线程）。
 pub fn serve_forever_internal(listener: TcpListener, ctx: InternalControlContext) {
-    for stream in listener.incoming().flatten() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    const MAX_CONCURRENT: usize = 64;
+
+    loop {
+        let (stream, _peer) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                tracing::error!(error = %e, "internal control accept 失败 (退避 100ms)");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+        };
+        if ACTIVE.load(Ordering::SeqCst) >= MAX_CONCURRENT {
+            tracing::warn!(
+                limit = MAX_CONCURRENT,
+                "internal control 连接数达上限，拒绝新连接"
+            );
+            drop(stream);
+            continue;
+        }
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
         let ctx = ctx.clone();
-        std::thread::spawn(move || serve_connection_internal(stream, &ctx));
+        std::thread::spawn(move || {
+            serve_connection_internal(stream, &ctx);
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        });
     }
 }
 
