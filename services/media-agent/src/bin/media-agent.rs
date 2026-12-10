@@ -730,8 +730,17 @@ fn main() {
                             ffmpeg_composition.backend.clone(),
                             world.supervisor.clone(),
                             world.lease_manager.clone(),
+                            world.event_sink.clone(),
+                            media_agent::config::PrototypeOutputConfig::from_env().hls_dir,
                         ),
                     ));
+                    // P0-4: FFmpeg 构建没有 ingest watchdog——由单一全局 reducer
+                    // 消费 internal 事件面（Supervisor 决策 + HLS 证据探针的
+                    // SignalVerified），否则 /health 永远停在 Ready/Starting。
+                    media_agent::agent_health::spawn_agent_state_reducer(
+                        world.event_intake.clone(),
+                        agent_state.clone(),
+                    );
                     internal_mgr = Some(ffmpeg_composition.manager.clone());
                     tracing::info!(
                         authorized_devices = ffmpeg_composition.authorizations.len(),
@@ -893,8 +902,15 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
                 composition.backend.clone(),
                 composition.supervisor.clone(),
                 composition.lease_manager.clone(),
+                composition.event_sink.clone(),
+                media_agent::config::PrototypeOutputConfig::from_env().hls_dir,
             ),
         ));
+    // P0-4: network-only 平面同样没有 watchdog；单一 reducer 消费 internal 事件面。
+    media_agent::agent_health::spawn_agent_state_reducer(
+        composition.event_intake.clone(),
+        agent_state.clone(),
+    );
     tracing::info!(
         authorized_sources,
         "network-only production composition ready: NetworkSourceBinding → Network Resources → SessionManager → FFmpeg MediaBackend (no device discovery, no device binding manifest, no device leases, no DeckLink, zero media started); 生产监督工厂已接线 (RTMP recovery monitor, owner-aware)"

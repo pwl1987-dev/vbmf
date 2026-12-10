@@ -31,6 +31,7 @@ compile_error!(
 );
 
 pub mod adapters;
+pub mod agent_health; // P0-4: FFmpeg production agent_state reducer (single global intake consumer)
 pub mod api_boundary; // P0.7C-7: External API Foundation (API Boundary Model + Idempotency 契约; 非 Web Server)
 pub mod audio; // P0.7B-2B: Canonical Audio Semantics (是什么, 非怎么处理)
 pub mod bootstrap; // A2-0/A20-03: 唯一构造源（只构造不运行; 双 bin 同源消费）
@@ -48,6 +49,8 @@ pub mod fixture; // HW-PORT-01 / MEDIA-RT-01 复用的 BMD-SDI-LOOPBACK Fixture 
 pub mod gates; // A2-0: 真机验收入口族（gates/ 模块族; 入口归 media-agent-gates bin）
 pub mod graph_intent;
 pub mod health;
+#[cfg(feature = "ffmpeg-backend")]
+pub mod hls_evidence; // P1-5b: FFmpeg HLS output evidence → SignalVerified (production HLS lane)
 pub mod hw_port_01; // HW-PORT-01 Gate: 端口级绑定闭环验收
 pub mod idempotency; // P0.7C-4: Idempotency (D9-A~E: 同一命令语义 + 原子 claim + replay/conflict)
 pub mod internal_control; // RCE-01A: Internal Runtime Control (/internal/v1/agent JSON-RPC 四方法; 生产组合根唯一可写控制入口)
