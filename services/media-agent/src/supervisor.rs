@@ -172,15 +172,15 @@ impl Supervisor {
     /// （`PipelineFault.pipeline` = 设备 canonical 身份, 与 `register`/
     /// `report_failure` 决策句柄同源; nil 仅在调用方确无设备上下文时出现
     /// = 未归属, custody 生产桥拒收——fail-closed 不放宽）。
-    /// Adapter 可提供专属 `RuntimeEventMapper` 消化 vendor 细节; 此处兜底使用默认映射器。
+    /// Adapter 不再提供专属 mapper；归一化统一由
+    /// `events::map_upstream_for_device` 完成（无设备上下文走 `map_upstream`，nil = 未归属）。
     pub fn ingest(
         &self,
         source: EventSource,
         device: Uuid,
         observation: &str,
     ) -> Option<RuntimeEvent> {
-        let mapper = crate::events::DefaultRuntimeEventMapper;
-        let ev = mapper.map_upstream_for_device(source, device, observation)?;
+        let ev = crate::events::map_upstream_for_device(source, device, observation)?;
         self.sink.emit(ev.clone());
         Some(ev)
     }

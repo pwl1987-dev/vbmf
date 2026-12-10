@@ -19,8 +19,8 @@
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
 - 本轮 owner 指令（2026-12-10）：生产就绪整改 + 架构精简 + 技术债治理 + 可靠性验证；单 Writer；
   `main` 唯一开发主线；禁止 force push / 历史重写 / 新建临时开发分支。
-- 当前 Work Packet：`W0-CODE-02`（`RuntimeEventMapper` 自由函数化）；`W0-AUTHORITY-01`、`W0-CODE-01` 已完成。
-  随后 `W0-CODE-03..04`（诊断注入/gates 精简）、`W0-AUDIT-01`（LeaseManager 证据审计）、`W1-AUDIT-01`（Principal Engineer 审计）。
+- 当前 Work Packet：`W0-CODE-03`（`DiagnosticFaultInjection` 精简）；`W0-AUTHORITY-01`、`W0-CODE-01`、`W0-CODE-02` 已完成。
+  随后 `W0-CODE-04`（gates 出运行时）、`W0-AUDIT-01`（LeaseManager 证据审计）、`W1-AUDIT-01`（Principal Engineer 审计）。
 - RD-01A 功能实现不在本轮队列；改 frozen Contract 须 assigned packet + owner/协调者审查。
 - 不自行宣称 COMPLETE / stability verified；BMD 证据必须绑定 exact commit / binary / Desktop Video / kernel。
 
@@ -32,13 +32,14 @@
 | 2026-12-10 | 五 PR 软件验证（BMD check clone） | mock 569 passed；ffmpeg 400 passed（2 ignored real-binary）；clippy `-D warnings` mock/ffmpeg PASS；gstreamer check + clippy PASS；fmt PASS；ARCH-PORTABILITY-01 PASS；真实 HLS 连续性 ignored test 在 BMD 4.08s PASS |
 | 2026-12-10 | GitHub CI @ `c9f84dc` | 9/9 check runs success：rust-format / rust-test-matrix / rust-clippy / hardware-test-compile / architecture-portability / gstreamer-build / session-lifecycle / v3-harness-tooling / control-plane |
 | 2026-12-10 | `W0-CODE-01` 折叠 `PipelineController` | 删除单实现 trait；`prepare/start/recover` 改为 `GStreamerPipelineController` 固有方法；BMD check：default/mock/simulation/ffmpeg/bmd+ffmpeg/bmd+gstreamer 全 PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS |
+| 2026-12-10 | `W0-CODE-02` 删除 `RuntimeEventMapper` | 归一化改为 `events::map_upstream` / `map_upstream_for_device` 自由函数；supervisor 与单测同步；BMD 全组合 check PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS |
 | 2026-11-27 | PR-STAB-01 v3 ladder 三档 PASS（历史绑定） | 2h / 8h / 24h 全 PASS；绑定 Runtime `8b68f7b4` / binary `c569aca7` / Desktop Video `16.5a1` / kernel `7.0.0-44-generic`。**仅对该四元组成立，当前 main 已失效** |
 | 2026-11-27 | WCO-01 operator UI 落 main | `4188981`（PR-STAB 账本）/ `51359bf`（WCO-01A/B/C） |
 | 2026-12-10 | 旧 M0 文档工作保全 | PR #116 `feat/m0-doc-gate-required-context`（tip `c3e59d5`）与本地 stash 双份保全；未合并、未修改、未关闭 |
 
 ## 3. Current Task
 
-**`W0-CODE-02` — `RuntimeEventMapper` trait → 自由函数（进行中）。**
+**`W0-CODE-03` — `DiagnosticFaultInjection` 精简（进行中）。**
 
 已完成：
 - `W0-AUTHORITY-01`：本地/远端/GitHub live `main` 对账；STATE 561KB→14KB；`current-work.yaml` 退役；
@@ -50,8 +51,11 @@
   ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS。
 
 剩余：
-- `W0-CODE-02`：删除 `RuntimeEventMapper`/`DefaultRuntimeEventMapper`，改为
-  `events::map_upstream` / `map_upstream_for_device` 自由函数；更新 supervisor 与单测。
+- `W0-CODE-02`：删除 `RuntimeEventMapper`/`DefaultRuntimeEventMapper`，归一化改为
+  `events::map_upstream` / `map_upstream_for_device` 自由函数；supervisor 与单测同步。
+  BMD 全组合 check PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS。
+
+剩余：
 - `W0-CODE-03`：`DiagnosticFaultInjection` trait → 中性闭包注入面或 inherent method；保留注入能力。
 - `W0-CODE-04`：`gates` feature-gating + `required-features` + CI 全组合覆盖。
 
@@ -68,8 +72,8 @@
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `3b74ea5`（`W0-AUTHORITY-01` governance commit）；上一个代码锚点
-  `c9f84dcb1859ae4d06631fd3ff1b2f50a1f2bcc9`
+- 写入时 live `main` = `0cb4014`（`W0-CODE-01`）；上一个治理锚点 `3b74ea5`；
+  上一个代码锚点 `c9f84dcb1859ae4d06631fd3ff1b2f50a1f2bcc9`
   （本地 `main` = `origin/main` = GitHub live main；37 commits after `8b68f7b4`，其中 15 个触及 `services/media-agent`）。
 - 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
 - 工作树在 `W0-AUTHORITY-01` 开始前干净；PR #116 旧改动在 `stash@{0}` 与远端分支双份保全。
@@ -148,8 +152,8 @@
 |---|---|---|---|
 | 1 | `W0-AUTHORITY-01` Authority 对账 + STATE 压缩 | DONE | 14KB STATE + 引用更新 + exact-HEAD CI 9/9 |
 | 2 | `W0-CODE-01` 折叠 `PipelineController` | DONE | BMD 全组合 check/test/clippy PASS |
-| 3 | `W0-CODE-02` `RuntimeEventMapper` → 自由函数 | IN PROGRESS | 无行为变化；全量测试/CI |
-| 4 | `W0-CODE-03` 精简 `DiagnosticFaultInjection` | READY | 注入能力不减；gate 回归 |
+| 3 | `W0-CODE-02` `RuntimeEventMapper` → 自由函数 | DONE | BMD 全组合 check/test/clippy PASS |
+| 4 | `W0-CODE-03` 精简 `DiagnosticFaultInjection` | IN PROGRESS | 注入能力不减；gate 回归 |
 | 5 | `W0-CODE-04` gates feature-gating + CI | READY | 生产 lib 不编译 gates；CI 覆盖组合 |
 | 6 | `W0-AUDIT-01` LeaseManager 证据审计 | PENDING | 证据报告；结论前不折叠 |
 | 7 | `W1-AUDIT-01` Principal Engineer 独立审计 | PENDING | 缺陷清单 + 复现/证据/RCA/最小修复 |
