@@ -230,6 +230,35 @@ impl PipelinePlan {
     }
 }
 
+/// HLS 分片序号续接（P1-5）: 扫描 `{dir}/seg%05d.ts` 取最大序号 + 1。
+///
+/// FFmpeg HLS muxer 的 `-start_number` 是媒体序号起点；`append_list` 会把
+/// 已有 playlist 条目数叠加到起点之上。只要新起点**严格大于**磁盘上的最大
+/// 分片号，新一进程就不会覆盖上一代仍在 playlist 里的分片（序号可能有空洞，
+/// HLS 允许）。目录不存在 / 无匹配分片 ⇒ 0（全新输出）。
+pub(crate) fn next_hls_segment_number(dir: &str) -> i64 {
+    let max = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let digits = name.strip_prefix("seg")?.strip_suffix(".ts")?;
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse::<u64>().ok()
+        })
+        .max();
+    match max {
+        None => 0,
+        Some(u64::MAX) => i64::MAX,
+        Some(m) => (m + 1).min(i64::MAX as u64) as i64,
+    }
+}
+
 impl PipelinePlan {
     /// 从控制面 `GraphRuntimeIntent` 物化 (Device Registry + Resolver 前置).
     pub fn from_intent(
@@ -1257,6 +1286,31 @@ mod tests {
         assert_eq!(
             OBSERVER_QUEUE,
             "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"
+        );
+    }
+
+    #[test]
+    fn pipeline_rt_01_next_hls_segment_number_scans_disk() {
+        // P1-5: 全新目录 ⇒ 0；已有分片 ⇒ 最大号 + 1；非分片文件忽略。
+        let dir = std::env::temp_dir().join(format!(
+            "vbmf-hls-scan-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scan dir");
+        let dir_str = dir.to_str().expect("utf8 temp dir");
+        assert_eq!(next_hls_segment_number(dir_str), 0, "空目录从 0 起");
+        std::fs::write(dir.join("seg00000.ts"), b"x").unwrap();
+        std::fs::write(dir.join("seg00041.ts"), b"x").unwrap();
+        std::fs::write(dir.join("seg0010.ts"), b"x").unwrap();
+        std::fs::write(dir.join("seg-bad.ts"), b"x").unwrap();
+        std::fs::write(dir.join("index.m3u8"), b"x").unwrap();
+        assert_eq!(next_hls_segment_number(dir_str), 42, "最大号 + 1");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            next_hls_segment_number("/nonexistent/vbmf-hls-dir"),
+            0,
+            "目录不存在按全新输出"
         );
     }
 

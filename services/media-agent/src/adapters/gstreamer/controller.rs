@@ -140,13 +140,20 @@ struct GstInstance {
 #[cfg(feature = "gstreamer-backend")]
 impl GstInstance {
     /// 通知 Bus watch 线程退出并释放 DeckLink 设备 (recover / drop 前置).
-    fn stop(&mut self) {
+    /// P1-2: `set_state(Null)` 失败意味着设备释放**未被确认**，必须向调用方
+    /// 报告——上层据此保留租约/allocation，绝不放行下一次 Start（双采）。
+    fn stop(&mut self) -> Result<(), PipelineError> {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = self.pipeline.set_state(gstreamer::State::Null);
+        self.pipeline
+            .set_state(gstreamer::State::Null)
+            .map(|_| ())
+            .map_err(|e| {
+                PipelineError::StopFailed(format!("pipeline set_state(Null) 未确认设备释放: {e}"))
+            })
     }
 }
 
@@ -315,18 +322,50 @@ impl PipelineController for GStreamerPipelineController {
                         ))
                     })?
             };
-            // 停止并丢弃旧实例: 通知 GLib 线程退出 + join + 释放 DeckLink 设备.
-            // A2-8-02-D: 旧实例销毁前捕获 tap 簿记（重建后重放——唯一事实源）。
-            let saved_taps: Vec<crate::contracts::media_tap::MediaTapAttachment> = {
-                let guard = self.instances.lock().unwrap();
-                guard
-                    .get(handle)
-                    .map(|i| i.media_taps.clone())
-                    .unwrap_or_default()
-            };
-            if let Some(mut old) = self.instances.lock().unwrap().remove(handle) {
-                old.stop();
+            // P1-5（诚实披露）: hlssink2（GStreamer 1.28.2）没有 start-number
+            // 属性，重建后分片从 seg00000 重新编号并重写 playlist。生产 HLS
+            // lane 走 FFmpeg backend（已实现号码续接）；gstreamer HLS 属诊断/
+            // 备用 lane，此处显式告警而不伪装连续。
+            if plan
+                .outputs
+                .iter()
+                .any(|o| matches!(o.kind, crate::pipeline::OutputKind::Hls))
+            {
+                tracing::warn!(
+                    handle = handle.0,
+                    "hlssink2 lacks start-number: HLS segment numbering restarts at 0 after recover (gstreamer lane known gap; FFmpeg lane continues)"
+                );
             }
+            // 停止并丢弃旧实例: 通知 GLib 线程退出 + join + 释放 DeckLink 设备。
+            // A2-8-02-D: 旧实例销毁前捕获 tap 簿记（重建后重放——唯一事实源）。
+            // P1-2: 整个「查退休 + 拆旧 + 失败回插」在 retired 锁内完成，与 stop
+            // 的「置退休 + 移除实例」互斥——否则失败回插可能越过并发 stop 的
+            // 清理，留下无 plan/health 登记的孤儿实例。
+            let saved_taps: Vec<crate::contracts::media_tap::MediaTapAttachment> = {
+                let retired = self.retired.lock().unwrap();
+                if retired.contains(handle) {
+                    return Err(PipelineError::StartFailed(format!(
+                        "pipeline handle 已 stop，recover 拒绝复活: {handle:?}"
+                    )));
+                }
+                let taken = self.instances.lock().unwrap().remove(handle);
+                let taps = taken
+                    .as_ref()
+                    .map(|i| i.media_taps.clone())
+                    .unwrap_or_default();
+                if let Some(mut old) = taken {
+                    if let Err(e) = old.stop() {
+                        // P1-2: 旧管线若未被确认拆除，设备可能仍被占用——此时重建
+                        // 新管线会双开 DeckLink。把实例放回登记表（下次 recover 重试），
+                        // 健康面保持旧实例事实，不翻假。
+                        self.instances.lock().unwrap().insert(*handle, old);
+                        return Err(PipelineError::StartFailed(format!(
+                            "recover 前旧管线停止未确认，拒绝重建（双开防护）: {e}"
+                        )));
+                    }
+                }
+                taps
+            };
             // 旧实例已拆除：健康面必须立即诚实翻假（build/Playing 失败时不得
             // 继续显示旧实例的 playing=true）。
             if let Some(hp) = crate::pipeline_events::health_arc(handle) {
@@ -456,7 +495,13 @@ impl MediaBackend for GStreamerPipelineController {
             (inst, plan_known)
         };
         if let Some(mut inst) = inst {
-            inst.stop();
+            if let Err(e) = inst.stop() {
+                // P1-2: 设备释放未确认（set_state(Null) 失败）——保留实例与
+                // health/anatomy/plan 登记，允许上层重试 stop；绝不注销观测面
+                // 制造“已释放”假象，也绝不让 Session 层归还租约（双采）。
+                self.instances.lock().unwrap().insert(*handle, inst);
+                return Err(e);
+            }
         } else if !plan_known {
             return Err(PipelineError::StartFailed(format!(
                 "未知 pipeline handle (stop): {handle:?}"
