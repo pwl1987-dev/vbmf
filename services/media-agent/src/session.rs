@@ -258,10 +258,24 @@ struct SessionInner {
     /// Start-rollback fail-closed: handles whose teardown was not confirmed.
     /// `stop()` retries these on the next call (phase stays Stopping).
     pending_stop_inputs: Vec<PipelineHandle>,
+    /// Output targets claimed for this session (HLS dir / RTMP URL).
+    output_claims: Vec<String>,
     /// Health projection: a `released` event was already emitted. Makes
     /// stop/close/terminal-failure release accounting idempotent per session
     /// (the reducer decrements active_sessions on every `released` event).
     released_emitted: bool,
+}
+
+/// Canonical output-target key: kind + normalized target. Trailing slashes on
+/// directory targets are not semantically distinct; RTMP URLs are kept as-is.
+fn output_claim_key(out: &crate::pipeline::OutputPlan) -> String {
+    let target = out.target.trim_end_matches('/');
+    let target = if target.is_empty() {
+        out.target.as_str()
+    } else {
+        target
+    };
+    format!("{}:{target}", out.kind.as_str())
 }
 
 /// D1 (RH-LC-01): start() CompletedStep 日志 — 每完成一步即追加;
@@ -344,6 +358,11 @@ pub struct SessionManager {
     observation_revision: std::sync::atomic::AtomicU64,
     /// D14: 观察谱系（构造一次 UUIDv4; 重启换新 → (lineage, revision) 进程内全序）。
     observation_lineage: uuid::Uuid,
+    /// W1 audit: exclusive output-target ownership (HLS dir / RTMP URL).
+    /// Two concurrent sessions writing the same playlist/URL corrupt each
+    /// other and cross-contaminate segment evidence; claim at start, release
+    /// only after confirmed stop/rollback.
+    output_owners: Mutex<HashMap<String, SessionId>>,
 }
 
 impl SessionManager {
@@ -380,11 +399,65 @@ impl SessionManager {
             supervision_factory: Mutex::new(None),
             observation_revision: std::sync::atomic::AtomicU64::new(1),
             observation_lineage: uuid::Uuid::new_v4(),
+            output_owners: Mutex::new(HashMap::new()),
         }
     }
 
     fn emit(&self, ev: RuntimeEvent) {
         self.events.emit(ev);
+    }
+
+    /// Claim every output target of `plans` for `id`. Same-session re-claim is
+    /// idempotent; a different owner fails before any backend action.
+    fn claim_output_targets(
+        &self,
+        id: &SessionId,
+        plans: &[crate::pipeline::PipelinePlan],
+    ) -> Result<Vec<String>, SessionError> {
+        let mut owners = self.output_owners.lock().unwrap();
+        let mut claimed: Vec<String> = Vec::new();
+        for plan in plans {
+            for out in &plan.outputs {
+                let key = output_claim_key(out);
+                match owners.get(&key) {
+                    Some(owner) if owner != id => {
+                        for k in &claimed {
+                            if owners.get(k) == Some(id) {
+                                owners.remove(k);
+                            }
+                        }
+                        return Err(SessionError::ResourceConflict(format!(
+                            "output target already owned by another session: {key}"
+                        )));
+                    }
+                    Some(_) => {
+                        // Same session already owns this target; idempotent.
+                    }
+                    None => {
+                        owners.insert(key.clone(), *id);
+                        claimed.push(key);
+                    }
+                }
+            }
+        }
+        Ok(claimed)
+    }
+
+    /// Release this session's output claims (idempotent; owner-checked).
+    fn release_output_claims(&self, id: &SessionId) {
+        let claims = {
+            let mut guard = self.sessions.lock().unwrap();
+            guard
+                .get_mut(id)
+                .map(|inner| std::mem::take(&mut inner.output_claims))
+                .unwrap_or_default()
+        };
+        let mut owners = self.output_owners.lock().unwrap();
+        for key in claims {
+            if owners.get(&key) == Some(id) {
+                owners.remove(&key);
+            }
+        }
     }
 
     /// A2-8-02-E: 注册**本 Session** 的停止生命周期 hook（Session-scoped
@@ -482,6 +555,7 @@ impl SessionManager {
                 stop_hooks_ran: false,
                 stop_in_flight: false,
                 pending_stop_inputs: Vec::new(),
+                output_claims: Vec::new(),
                 released_emitted: false,
             },
         );
@@ -832,6 +906,24 @@ impl SessionManager {
                 return Err(SessionError::InvalidTransition(reason));
             }
         };
+        // W1 audit: output targets are exclusive session resources. Claim them
+        // before any backend action; a second session targeting the same HLS
+        // directory / RTMP URL would overwrite playlists/segments and poison
+        // segment evidence. Claims are released only after confirmed stop.
+        let output_claims = match self.claim_output_targets(id, &plans) {
+            Ok(claims) => claims,
+            Err(e) => {
+                let reason = format!("output target: {e}");
+                self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
+                return Err(e);
+            }
+        };
+        {
+            let mut guard = self.sessions.lock().unwrap();
+            if let Some(inner) = guard.get_mut(id) {
+                inner.output_claims = output_claims;
+            }
+        }
         self.emit(RuntimeEvent::SourceMaterialized {
             device_id: intent
                 .devices
@@ -1199,6 +1291,8 @@ impl SessionManager {
             }
             return Err(e);
         }
+        // Backend death is confirmed: the output target is free again.
+        self.release_output_claims(id);
         {
             let mut guard = self.sessions.lock().unwrap();
             // 2026-12-10 复核（stop/close 竞态）：set_phase 放锁后并发 close 可移除
@@ -1243,6 +1337,7 @@ impl SessionManager {
         // must decrement the health fold exactly once. Released sessions already
         // emitted it via set_phase; the per-session flag makes this idempotent.
         self.emit_released_projection_once(id);
+        self.release_output_claims(id);
         if let Some(inner) = self.sessions.lock().unwrap().remove(id) {
             // 兜底零孤儿 (终态正常已释放; 防御性回收)。
             self.resources.release_allocation(inner.holder);
@@ -1701,6 +1796,7 @@ impl SessionManager {
         if leases_held {
             self.rollback_lease_and_reservation(id, holder);
         }
+        self.release_output_claims(id);
         let _ = self.set_phase(id, SessionPhase::StartFailed);
         self.emit(RuntimeEvent::SessionFailed {
             session_id: id.0,
@@ -3402,6 +3498,56 @@ mod tests {
             backend.stops.load(Ordering::SeqCst),
             2,
             "重试只停未确认句柄 (恰一次)"
+        );
+    }
+
+    #[test]
+    fn output_target_claims_are_exclusive_and_released() {
+        // W1 audit: two sessions writing the same HLS dir/RTMP URL corrupt the
+        // playlist/segment namespace and cross-contaminate evidence. The claim
+        // is exclusive per session and released only by the owner.
+        let devices = two_devices();
+        let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let mgr = manager_with(
+            Arc::new(MockBackend),
+            &devices,
+            lm,
+            SessionTuning::default(),
+        );
+        let a = mgr.create(intent_for(&devices[0])).expect("create a");
+        let b = mgr.create(intent_for(&devices[1])).expect("create b");
+        let plan = {
+            let mut plan = crate::pipeline::PipelinePlan::self_test();
+            plan.outputs = vec![crate::pipeline::OutputPlan {
+                kind: crate::pipeline::OutputKind::Hls,
+                video_bitrate_kbps: 6000,
+                audio_bitrate_bps: 128_000,
+                target: "/tmp/vbmf-output-claim-test".into(),
+            }];
+            plan
+        };
+        let claims = mgr
+            .claim_output_targets(&a, std::slice::from_ref(&plan))
+            .expect("first claim");
+        assert_eq!(claims.len(), 1, "one output target claimed");
+        mgr.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&a)
+            .unwrap()
+            .output_claims = claims;
+        let err = mgr
+            .claim_output_targets(&b, std::slice::from_ref(&plan))
+            .expect_err("second session must be rejected");
+        assert!(matches!(err, SessionError::ResourceConflict(_)));
+        // Owner re-claim is idempotent and must not release the existing claim.
+        assert!(mgr
+            .claim_output_targets(&a, std::slice::from_ref(&plan))
+            .is_ok());
+        mgr.release_output_claims(&a);
+        assert!(
+            mgr.claim_output_targets(&b, &[plan]).is_ok(),
+            "target is free after owner release"
         );
     }
 
