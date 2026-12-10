@@ -19,7 +19,7 @@
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
 - 本轮 owner 指令（2026-12-10）：生产就绪整改 + 架构精简 + 技术债治理 + 可靠性验证；单 Writer；
   `main` 唯一开发主线；禁止 force push / 历史重写 / 新建临时开发分支。
-- 当前 Work Packet：`W0-AUDIT-01`（LeaseManager 证据审计，不折叠）；`W0-AUTHORITY-01`、`W0-CODE-01..04` 已完成。
+- 当前 Work Packet：`W1-AUDIT-01`（Principal Engineer 独立审计 + 缺陷修复）；`W0-AUTHORITY-01`、`W0-CODE-01..04`、`W0-AUDIT-01` 已完成。
   随后 `W1-AUDIT-01`（Principal Engineer 审计）。
 - RD-01A 功能实现不在本轮队列；改 frozen Contract 须 assigned packet + owner/协调者审查。
 - 不自行宣称 COMPLETE / stability verified；BMD 证据必须绑定 exact commit / binary / Desktop Video / kernel。
@@ -40,41 +40,39 @@
 
 ## 3. Current Task
 
-**`W0-AUDIT-01` — LeaseManager owner/并发/进程死亡/重试语义证据审计（进行中）。**
+**`W1-AUDIT-01` — Principal Engineer 独立审计（进行中）。**
 
-已完成：
-- `W0-AUTHORITY-01`：本地/远端/GitHub live `main` 对账；STATE 561KB→14KB；`current-work.yaml` 退役；
-  AGENTS/INDEX/cursor/toolchain/state-scope 引用更新；`RUNTIME_SESSION_MODEL` 生命周期与
-  `STANDALONE_MEDIA_AGENT_OPERATIONS` `/health` additive 字段完成代码对齐；exact-HEAD CI 9/9 green。
-- `W0-CODE-01`：`PipelineController` 单实现 trait 删除，生命周期方法并入
-  `GStreamerPipelineController` 固有 impl；`MediaBackend` 委托 inherent 方法；注释同步。
-  BMD 验证：default/mock/simulation/ffmpeg/bmd+ffmpeg/bmd+gstreamer check PASS；mock 569 /
-  ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS。
+已完成（Wave 0）：
+- `W0-AUTHORITY-01`：live main/CI/BMD/frozen Contract 对账；STATE 561KB→14KB；`current-work.yaml` 退役；
+  引用更新；`RUNTIME_SESSION_MODEL` 生命周期与 `/health` additive 字段代码对齐；exact-HEAD CI 9/9。
+- `W0-CODE-01`：`PipelineController` 单实现 trait 删除，生命周期并入 `GStreamerPipelineController` 固有 impl。
+- `W0-CODE-02`：`RuntimeEventMapper` trait → `events::map_upstream` / `map_upstream_for_device` 自由函数。
+- `W0-CODE-03`：`DiagnosticFaultInjection` → inherent `inject_runtime_stall` + registry 中性闭包；补
+  `SessionInput.source_ref` 测试初始化、GStreamer SelfTest lavfi 源、rollback 有界收敛；gstreamer 415/415。
+- `W0-CODE-04`：`gates` feature + `required-features`；install.sh 分离构建；CI gates × backend 组合；
+  BMD gates test 360/360、gstreamer 403/403、生产 bmd+gstreamer 0 warning。
+- `W0-AUDIT-01`（LeaseManager，**不折叠**）：owner/release/renew + stale-release 双测；tick 续期先于清扫
+  （Leased/Binding/Starting/Running/Stopping 均在册）；TTL 60s / renew 15s / tick 5s。残余：TTL 溢出
+  fail-open 边缘、FFmpeg 子进程无 PDEATHSIG（systemd KillMode=control-group 兜底）。
 
-剩余：
-- `W0-CODE-02`：删除 `RuntimeEventMapper`/`DefaultRuntimeEventMapper`，归一化改为
-  `events::map_upstream` / `map_upstream_for_device` 自由函数；supervisor 与单测同步。
-  BMD 全组合 check PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS。
+剩余（Phase 4）：
+- 汇总五路只读审计（session lifecycle / vendor process-resource / health+evidence / control-plane +
+  web-console / transport extreme inputs）；对每个真实缺陷执行 复现 → 证据 → RCA → 最小正确修复 →
+  focused/regression → CI。禁止吞错、删测试、降标准。
+- `W1-BMD-01`：代码冻结后 BMD exact-commit 部署 + 2h→8h→24h ladder（需确认硬件窗口）。
 
-剩余：
-- `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；
-  结论前**不折叠**。已见候选：`is_expired` 对超大 TTL 的 `checked_add_signed` 溢出回落
-  `Utc::now()`（fail-open 边缘）、FFmpeg 子进程无 PDEATHSIG（systemd KillMode=control-group
-  兜底，非 systemd 启动时有孤儿风险）。
-- `W1-AUDIT-01`：Principal Engineer 独立审计（含 Starting 窗口、证据可靠性、Health/Watchdog 重复编排）。
-
-**验收**：无行为变化；focused + 全量测试；BMD check/clippy；exact-HEAD CI；每包独立回滚。
+**验收**：无行为变化（Wave 0）；focused + 全量测试；BMD check/clippy；exact-HEAD CI；每包独立回滚。
 
 ## 4. Next Task
 
 按队列顺序，一次一个 Work Packet、独立提交、独立 CI、可独立回滚：
 
-1. `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；**证据不足不折叠**。
-2. `W1-AUDIT-01`：Principal Engineer 独立审计（含 FFmpeg 孤儿进程、Starting 窗口、HLS/证据可靠性）。
+1. `W1-AUDIT-01`：Principal Engineer 独立审计（含 FFmpeg 孤儿进程、Starting 窗口、HLS/证据可靠性）；
+   发现实际缺陷按 复现 → 证据 → RCA → 最小修复 → focused/regression → CI。
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `53e9a48`（`W0-CODE-03`）；上一个包 `3f9b45a`；
+- 写入时 live `main` = `6959f73`（`W0-CODE-04`）；上一个包 `53e9a48`；
   上一个代码锚点 `c9f84dcb1859ae4d06631fd3ff1b2f50a1f2bcc9`
   （本地 `main` = `origin/main` = GitHub live main；37 commits after `8b68f7b4`，其中 15 个触及 `services/media-agent`）。
 - 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
@@ -134,6 +132,11 @@
 8. **PR #116 parked**：与当前 main 的 STATE/文档改动会冲突；在 owner 裁决前不合并/不关闭。
 9. **闭源 DeckLink SDK 黑盒**：DV 升级可再次改变泄漏/时延行为；稳定性证据绑定四元组，任一项变更即作废。
 10. **direct push 治理风险**：分支保护无 required PR review；依赖本地验证 + exact-HEAD CI 纪律，不能靠分支保护兜底。
+11. **Lease TTL 溢出边缘**：`is_expired` 对超大 TTL 的 `checked_add_signed` 溢出回落 `Utc::now()`，
+    语义上 fail-open；当前 TTL 固定 60s（配置来源）不可达，但属静默失败类别，W1 硬化。
+12. **FFmpeg 子进程孤儿窗口**：无 `PR_SET_PDEATHSIG`；systemd `KillMode=control-group` 在 service 停止/
+    重启时清 cgroup，但手工启动或 start-limit 命中后残留子进程可能继续占 DeckLink。W1 加 PDEATHSIG
+    或启动 orphan 扫描。
 
 ## 9. Verification Debt
 
@@ -151,6 +154,8 @@
   CI `gstreamer-build` 已新增 test step（SelfTest，不触 DeckLink）。
 - ~~gates 编译组合~~ — **CLEARED（2026-12-10，W0-CODE-04）**：`gates` feature + `required-features`；
   BMD 覆盖 neutral/simulation/mock/ffmpeg/hardware-test/bmd+gstreamer；CI 已加组合 build/test/clippy。
+- **LeaseManager 硬化**：不折叠（frozen SoT §15.2 + SessionManager trait 消费）；待处理 TTL 溢出
+  fail-open 边缘；FFmpeg 子进程 PDEATHSIG / 启动 orphan 扫描（W1）。
 
 ## 10. Task Queue
 
@@ -161,8 +166,8 @@
 | 3 | `W0-CODE-02` `RuntimeEventMapper` → 自由函数 | DONE | BMD 全组合 check/test/clippy PASS |
 | 4 | `W0-CODE-03` 精简 `DiagnosticFaultInjection` + 修复 gstreamer 测试车道 | DONE | diagnostic 3/3、mock 570、ffmpeg 401、clippy 三组合 PASS |
 | 5 | `W0-CODE-04` gates feature-gating + CI | DONE | BMD 全组合 + gates test 360/360 + CI 步骤落地 |
-| 6 | `W0-AUDIT-01` LeaseManager 证据审计 | IN PROGRESS | 证据报告；结论前不折叠 |
-| 7 | `W1-AUDIT-01` Principal Engineer 独立审计 | PENDING | 缺陷清单 + 复现/证据/RCA/最小修复 |
+| 6 | `W0-AUDIT-01` LeaseManager 证据审计 | DONE（不折叠） | owner/release/renew/并发/tick 顺序证据；残余 TTL 溢出边缘 + 孤儿进程风险 |
+| 7 | `W1-AUDIT-01` Principal Engineer 独立审计 | IN PROGRESS | 缺陷清单 + 复现/证据/RCA/最小修复 |
 | 8 | `W1-BMD-01` 当前 main 部署 + 2h/8h/24h | BLOCKED（需代码冻结 + BMD 窗口） | exact-tuple 证据 |
 | — | Backlog：Starting stop / force-release / GStreamer HLS / ENDLIST | BACKLOG | 产品/架构裁决后入队 |
 
