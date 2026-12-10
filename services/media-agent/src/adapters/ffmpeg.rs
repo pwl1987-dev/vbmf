@@ -147,9 +147,22 @@ impl ProcessSpawner {
             .name("vbmf-ffmpeg-spawner".into())
             .spawn(move || {
                 while let Ok(mut request) = rx.recv() {
-                    let spawned = request.command.spawn();
-                    // Receiver gone (caller gave up): keep serving future requests.
-                    let _ = request.reply.send(spawned);
+                    match request.command.spawn() {
+                        Ok(child) => {
+                            // If the caller disappeared after enqueueing, do not
+                            // leak an already-forked child: no one owns its
+                            // Child handle anymore.
+                            if let Err(std::sync::mpsc::SendError(Ok(mut child))) =
+                                request.reply.send(Ok(child))
+                            {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            }
+                        }
+                        Err(e) => {
+                            let _ = request.reply.send(Err(e));
+                        }
+                    }
                 }
             })?;
         Ok(Self {
