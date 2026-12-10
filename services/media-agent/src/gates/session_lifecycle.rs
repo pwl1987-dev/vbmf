@@ -179,7 +179,6 @@ pub fn run(
                                     gate_dev_uuid,
                                     sup.clone(),
                                     lm.clone(),
-                                    agent_state.clone(),
                                     event_sink.clone(),
                                     event_intake.clone(),
                                     owner,

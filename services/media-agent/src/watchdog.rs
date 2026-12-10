@@ -33,7 +33,7 @@ use crate::session::SessionStopHook;
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
 use crate::stop_signal::StopSignal;
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
-use crate::{events, health, lease, supervisor};
+use crate::{events, lease, supervisor};
 
 /// 生产监督句柄：可停止、可 join，并在 stop 时按 owner 清预算。
 ///
@@ -44,12 +44,10 @@ use crate::{events, health, lease, supervisor};
 pub struct IngestWatchdogHandle {
     stop: Arc<StopSignal>,
     join: Mutex<Option<JoinHandle<()>>>,
-    pipeline: crate::pipeline::PipelineHandle,
     device_id: Uuid,
     owner: String,
     supervisor: Arc<Mutex<supervisor::Supervisor>>,
     leases: Arc<lease::InMemoryLeaseManager>,
-    agent_state: Arc<Mutex<health::AgentState>>,
 }
 
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
@@ -79,15 +77,6 @@ impl SessionStopHook for IngestWatchdogHandle {
         self.stop_and_join();
         Ok(())
     }
-
-    /// Health is published only after SessionManager confirms Released. A
-    /// failed/fail-closed stop must never report Ready (2026-12-10 audit).
-    fn on_session_stopped(&self, _id: &crate::session::SessionId) -> Result<(), String> {
-        if !crate::pipeline_events::other_health_exists(&self.pipeline) {
-            *self.agent_state.lock().unwrap() = health::AgentState::Ready;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
@@ -98,7 +87,6 @@ pub fn spawn_ingest_watchdog(
     device_uuid: Uuid,
     sup: Arc<std::sync::Mutex<supervisor::Supervisor>>,
     lm: Arc<lease::InMemoryLeaseManager>,
-    agent_state: Arc<std::sync::Mutex<health::AgentState>>,
     sink: Arc<dyn events::RuntimeEventSink>,
     intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
     owner: String,
@@ -108,12 +96,20 @@ pub fn spawn_ingest_watchdog(
     let thread_owner = owner.clone();
     let handle_sup = sup.clone();
     let handle_lm = lm.clone();
-    let handle_agent_state = agent_state.clone();
     let join = std::thread::Builder::new()
         .name(format!("vbmf-ingest-watchdog-{}", handle.0))
         .spawn(move || {
         let watch_stop = thread_stop;
         let owner = thread_owner;
+        // W2-EVENT-01: discard the previous generation's residue BEFORE
+        // subscribing (stale Released/Failed events must not seed this epoch),
+        // then receive only events carrying this device identity.
+        let _ = intake.lock().unwrap().consume();
+        let subscription = intake.lock().unwrap().subscribe_device(device_uuid);
+        let _subscription_guard = crate::event_intake::SubscriptionGuard::new(
+            intake.clone(),
+            subscription.id(),
+        );
         // A1/A2 在 start 前已由 materialize (身份解析) + lm.is_valid (租约) 保证, 否则不会进 watchdog.
         let _stability_window = std::time::Duration::from_secs(10); // MEDIA-RT-01C 验收窗口
         let mut prev_video = 0u64;
@@ -127,18 +123,8 @@ pub fn spawn_ingest_watchdog(
         // 2026-12-10 复核（Escalate 后每 tick 重报）：ManualRequired 是人工处置态，
         // 必须闩锁到真实健康 (pass) 或 operator stop；否则 has_error 常真会每
         // 500ms 递增预算/重发 HealthChanged。
-        let mut manual_latched = false;
-        // 2026-12-10 复核（跨会话污染）：watchdog 在本会话 backend.start 之后才
-        // 创建，internal intake 里可能残留上一会话的 SessionFailed/Released/
-        // HealthChanged。整段重放会让旧 Degraded 按优先级格永久压住新会话的
-        // Capturing（SignalVerified 只 elevate、不下压）。本代视图从“本会话
-        // Starting、恰好一个活跃会话”开始；历史只留在 projection log。
-        let _ = intake.lock().unwrap().consume();
-        let mut health_fold = crate::health::HealthFold {
-            agent: crate::health::AgentState::Starting,
-            active_sessions: 1,
-        };
-        // P0-7D-2.1: SignalVerified 点亮闩锁 (a4 信号检出翻真只发一次)。
+let mut manual_latched = false;
+        // P0-7D-2.1: SignalVerified 点亮闩锁 (a4 信号检出翻真只发一次).
         let mut signal_latched = false;
         loop {
             // 可中断睡眠：Session stop hook 先于 backend.stop 调用，必须能在
@@ -235,17 +221,12 @@ pub fn spawn_ingest_watchdog(
                     port_id: None,
                 });
             }
-            // P0-7D-1.3 + 03-01-B (事件内消费): internal 平面唯一 drain 边界——
-            // 边界内 custody 全量恰一次累积 (A2-7 桥提取规则: echo 排除/nil 拒收),
-            // drained 返回本 tick 批次供本地 fold (health/fault_trigger 分区
-            // 语义与既有行为一致) → reduce → 写回 agent_state。
-            // 03-01-D (R45 §11): 同一临界区内 custody 归因装配——
-            // `attribute_failures` 首个生产消费点 (单输入 watchdog 无
-            // Bridge/Program 观测列, 域分类证据缺席 → 不分类, 见
-            // assemble_decision_input)。
+            // W2-EVENT-01: trigger the sole drain, then read only this device's
+            // identity-scoped queue. Another driver may have drained first;
+            // the fan-out still delivered our events.
             let (drained_internal, decision_attributed) = {
                 let mut g = intake.lock().unwrap();
-                let drained = g.consume();
+                let _ = g.consume();
                 let (_, attributed) = assemble_decision_input(
                     device_uuid,
                     None,
@@ -253,15 +234,14 @@ pub fn spawn_ingest_watchdog(
                     None,
                     &g.observations().failures,
                 );
-                (drained, attributed)
+                drop(g);
+                (subscription.drain(), attributed)
             };
             // P0-7D-1.4 (事件驱动故障输入): 谓词抽为 supervisor::fault_trigger_from_events
             // (纯函数, mock 面可测 — 见 evt_int_rt_01_fault_trigger_echo_never_retriggers);
             // 自回声排除/归属判定/平面分离语义在彼处锁定。
             let fault_from_events =
                 supervisor::fault_trigger_from_events(&drained_internal, device_uuid);
-            health_fold = crate::health::reduce(&health_fold, &drained_internal);
-            *agent_state.lock().unwrap() = health_fold.agent;
 
             // 错误 / 事件驱动故障 → Supervisor 决策引擎 (仅决策, 不碰 GStreamer).
             // RH-BUS-02 (review fix): Error/EOS 走上方 canonical ingest 路径, 由
@@ -410,12 +390,10 @@ pub fn spawn_ingest_watchdog(
     Arc::new(IngestWatchdogHandle {
         stop,
         join: Mutex::new(Some(join)),
-        pipeline: handle,
         device_id: device_uuid,
         owner,
         supervisor: handle_sup,
         leases: handle_lm,
-        agent_state: handle_agent_state,
     })
 }
 
@@ -885,7 +863,6 @@ pub fn spawn_execution_group_watchdog(
     group: Arc<std::sync::Mutex<crate::switch_execution::ExecutionGroup>>,
     sup: Arc<std::sync::Mutex<supervisor::Supervisor>>,
     lm: Arc<lease::InMemoryLeaseManager>,
-    agent_state: Arc<std::sync::Mutex<health::AgentState>>,
     sink: Arc<dyn events::RuntimeEventSink>,
     intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
     // 03-01-E（R45 §11）: 桥 liveness 观测 view（bundle 第三 trait view
@@ -900,7 +877,12 @@ pub fn spawn_execution_group_watchdog(
     std::thread::spawn(move || {
         let mut prev: std::collections::HashMap<Uuid, (u64, u64)> =
             group_inputs.iter().map(|(d, _)| (*d, (0, 0))).collect();
-        let mut health_fold = crate::health::HealthFold::bootstrap(*agent_state.lock().unwrap());
+        // W2-EVENT-01: diagnostic multi-input group needs all events (it
+        // filters by its own device set), but it must not steal them from the
+        // single-input watchdogs or the global reducer.
+        let subscription = intake.lock().unwrap().subscribe_all();
+        let _subscription_guard =
+            crate::event_intake::SubscriptionGuard::new(intake.clone(), subscription.id());
         let mut signal_latched: std::collections::HashSet<Uuid> = Default::default();
         // 03-01-E: Program 进度列的两采样状态（program_progress_since 语义
         // =帧计数增长, 与 gate L5d 同口径; 首采样前无分类证据）。
@@ -994,13 +976,14 @@ pub fn spawn_execution_group_watchdog(
                     group.lock().unwrap().complete_switch(to);
                 }
             }
-            // 事件内消费: 03-01-B 唯一 drain 边界（边界内 custody 全量恰一次
-            // 累积）→ reduce → 写回 agent_state。03-01-D: 同一临界区取出
-            // custody 累积证据供决策输入归因装配（只读 clone, 不重新 drain）。
+            // W2-EVENT-01: one destructive drain, then read this subscription's
+            // queue. Other drivers draining first still fan out to us.
             let (drained, custody_failures) = {
                 let mut g = intake.lock().unwrap();
-                let d = g.consume();
-                (d, g.observations().failures.clone())
+                let _ = g.consume();
+                let custody = g.observations().failures.clone();
+                drop(g);
+                (subscription.drain(), custody)
             };
             // RH-BUS-02 (review fix): 组决策候选的 Bus 致命来源**只**从 drained
             // canonical RuntimeEvents 派生（exact-device; nil/unrelated/
@@ -1008,8 +991,6 @@ pub fn spawn_execution_group_watchdog(
             // PipelineFault 当 tick 即在本批, 时序闭合。
             let group_devices: Vec<Uuid> = group_inputs.iter().map(|(d, _)| *d).collect();
             let bus_fatal_devices = canonical_fault_devices_from_events(&drained, &group_devices);
-            health_fold = crate::health::reduce(&health_fold, &drained);
-            *agent_state.lock().unwrap() = health_fold.agent;
             // 03-01-G（R46）: 组 watchdog 真机活体观测行——**仅诊断输出,
             // 零决策逻辑**（线程活性 + 三列证据实时可得性 + 分类器活体;
             // 分类经同一 assemble_decision_input 纯函数, 结果不入任何状态,

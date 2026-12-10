@@ -103,7 +103,6 @@ pub struct GstSupervisorFactory {
     backend: Arc<dyn crate::contracts::backend::MediaBackend>,
     supervisor: Arc<std::sync::Mutex<crate::supervisor::Supervisor>>,
     leases: Arc<crate::lease::InMemoryLeaseManager>,
-    agent_state: Arc<std::sync::Mutex<crate::health::AgentState>>,
     events: Arc<dyn crate::events::RuntimeEventSink>,
     intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
 }
@@ -114,7 +113,6 @@ impl GstSupervisorFactory {
         backend: Arc<dyn crate::contracts::backend::MediaBackend>,
         supervisor: Arc<std::sync::Mutex<crate::supervisor::Supervisor>>,
         leases: Arc<crate::lease::InMemoryLeaseManager>,
-        agent_state: Arc<std::sync::Mutex<crate::health::AgentState>>,
         events: Arc<dyn crate::events::RuntimeEventSink>,
         intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
     ) -> Self {
@@ -122,7 +120,6 @@ impl GstSupervisorFactory {
             backend,
             supervisor,
             leases,
-            agent_state,
             events,
             intake,
         }
@@ -164,7 +161,6 @@ impl SessionSupervisorFactory for GstSupervisorFactory {
                     device_id,
                     self.supervisor.clone(),
                     self.leases.clone(),
-                    self.agent_state.clone(),
                     self.events.clone(),
                     self.intake.clone(),
                     owner,

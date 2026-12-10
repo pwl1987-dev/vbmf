@@ -19,7 +19,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::event_intake::InternalEventIntake;
+use crate::event_intake::{EventSubscription, InternalEventIntake, SubscriptionGuard};
 use crate::health::{self, AgentState, HealthFold};
 
 /// 单一全局 reducer。`tick` 是同步一次折叠，便于测试；生产由
@@ -28,6 +28,11 @@ pub struct AgentStateReducer {
     intake: Arc<Mutex<InternalEventIntake>>,
     agent_state: Arc<Mutex<AgentState>>,
     fold: Mutex<HealthFold>,
+    /// W2-EVENT-01: all-events subscription. The reducer never assumes its own
+    /// `consume()` returned the batch — another watchdog may have drained it;
+    /// identity-scoped fan-out still enqueues every event here.
+    subscription: Mutex<EventSubscription>,
+    _subscription_guard: SubscriptionGuard,
 }
 
 impl AgentStateReducer {
@@ -39,17 +44,25 @@ impl AgentStateReducer {
         // Starting 落成 Ready（SE-01A readiness），fold 必须与发布面一致，
         // 否则“无变化”的 tick 会让 /health 与内部 fold 长期分叉。
         let initial = *agent_state.lock().unwrap();
+        let subscription = intake.lock().unwrap().subscribe_all();
+        let guard = SubscriptionGuard::new(intake.clone(), subscription.id());
         Self {
             intake,
             agent_state,
             fold: Mutex::new(HealthFold::bootstrap(initial)),
+            subscription: Mutex::new(subscription),
+            _subscription_guard: guard,
         }
     }
 
-    /// Drain 一个批次并折叠。返回 `Some((from, to))` 仅当对外发布的
-    /// agent 态发生变化（调用方据此打点，不必每 tick 刷日志）。
+    /// Drain the global subscription queue (all consumers share one drain
+    /// boundary; whichever driver runs first fans out to everyone).
     pub fn tick(&self) -> Option<(AgentState, AgentState)> {
-        let batch = self.intake.lock().unwrap().consume();
+        // Trigger a drain so events produced by drivers that do not consume
+        // (e.g. SessionManager) still reach this queue. The returned batch is
+        // intentionally ignored: the subscription queue is the single input.
+        let _ = self.intake.lock().unwrap().consume();
+        let batch = self.subscription.lock().unwrap().drain();
         if batch.is_empty() {
             return None;
         }
@@ -179,5 +192,66 @@ mod tests {
         let changed = r.tick().expect("manual_required → recovered 必须发布");
         assert_eq!(changed.1, AgentState::Capturing);
         assert_eq!(*state.lock().unwrap(), AgentState::Capturing);
+    }
+
+    /// W2-EVENT-01: A released while B is still Running must not project Ready.
+    #[test]
+    fn reducer_stop_a_does_not_project_ready_while_b_runs() {
+        let (r, log, state) = reducer();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        log.push(RuntimeEvent::SessionCreated { session_id: a });
+        log.push(RuntimeEvent::SessionCreated { session_id: b });
+        log.push(RuntimeEvent::SignalVerified {
+            device_id: a,
+            port_id: None,
+        });
+        assert_eq!(r.tick(), Some((AgentState::Ready, AgentState::Capturing)));
+        assert_eq!(*state.lock().unwrap(), AgentState::Capturing);
+
+        log.push(RuntimeEvent::SessionStateChanged {
+            session_id: a,
+            from: "Running".into(),
+            to: "Released".into(),
+        });
+        assert_eq!(
+            r.tick(),
+            None,
+            "one active session remains; state must not change"
+        );
+        assert_eq!(
+            *state.lock().unwrap(),
+            AgentState::Capturing,
+            "stopping A must never publish Ready while B is Running"
+        );
+
+        log.push(RuntimeEvent::SessionStateChanged {
+            session_id: b,
+            from: "Running".into(),
+            to: "Released".into(),
+        });
+        assert_eq!(r.tick(), Some((AgentState::Capturing, AgentState::Ready)));
+    }
+
+    /// W2-EVENT-01: the reducer must still see the batch when another driver
+    /// (watchdog) consumed the shared intake first.
+    #[test]
+    fn reducer_receives_events_drained_by_another_consumer() {
+        let log = Arc::new(RuntimeEventLog::new());
+        let intake = Arc::new(Mutex::new(InternalEventIntake::new(log.clone())));
+        let state = Arc::new(Mutex::new(AgentState::Ready));
+        let r = AgentStateReducer::new(intake.clone(), state.clone());
+        let device = Uuid::new_v4();
+        // Another watchdog subscription drains the log first.
+        let other = intake.lock().unwrap().subscribe_device(device);
+        log.push(RuntimeEvent::PipelineFault {
+            pipeline: device,
+            summary: "watchdog consumed this batch".into(),
+            retryable: true,
+        });
+        let _ = intake.lock().unwrap().consume();
+        assert_eq!(other.drain().len(), 1);
+        assert_eq!(r.tick(), Some((AgentState::Ready, AgentState::Degraded)));
+        assert_eq!(*state.lock().unwrap(), AgentState::Degraded);
     }
 }

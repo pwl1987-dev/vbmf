@@ -33,10 +33,96 @@
 //! 真实测试结果后另行裁决——本轮仅暴露 [`InternalEventIntake::observations`]
 //! 只读访问, 不新增生产消费者。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use crate::custody::{observations_from_events, CustodyObservations};
 use crate::events::{RuntimeEvent, RuntimeEventLog};
+use uuid::Uuid;
+
+/// W2-EVENT-01: identity-scoped non-destructive fan-out. The intake stays the
+/// sole destructive drain owner; every drained batch is copied to subscribers
+/// whose scope matches the event's canonical identity. A consumer never steals
+/// another session's evidence.
+#[derive(Debug)]
+struct Subscriber {
+    all: bool,
+    device: Option<Uuid>,
+    tx: Sender<RuntimeEvent>,
+}
+
+/// One subscription queue. The guard performs deterministic unsubscribe; a
+/// dropped receiver without a guard is also pruned on the next route.
+#[derive(Debug)]
+pub struct EventSubscription {
+    id: u64,
+    rx: Receiver<RuntimeEvent>,
+}
+
+impl EventSubscription {
+    /// Drain only this subscriber's queue (non-destructive to the shared log).
+    pub fn drain(&self) -> Vec<RuntimeEvent> {
+        self.rx.try_iter().collect()
+    }
+
+    /// Subscription id for [`SubscriptionGuard`].
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// RAII unsubscribe: a watchdog/reducer thread that exits can never keep a
+/// queue receiving events for a dead generation.
+#[derive(Debug)]
+pub struct SubscriptionGuard {
+    intake: Arc<Mutex<InternalEventIntake>>,
+    id: u64,
+}
+
+impl SubscriptionGuard {
+    pub fn new(intake: Arc<Mutex<InternalEventIntake>>, id: u64) -> Self {
+        Self { intake, id }
+    }
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .intake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.unsubscribe(self.id);
+    }
+}
+
+fn event_device(ev: &RuntimeEvent) -> Option<Uuid> {
+    match ev {
+        // Upstream canonical faults carry the device identity in `pipeline`
+        // (watchdog ingest: EventSource::Upstream + device_uuid).
+        RuntimeEvent::PipelineFault { pipeline, .. } => Some(*pipeline),
+        RuntimeEvent::HardwareFault { device_id, .. }
+        | RuntimeEvent::AmbiguousIdentity { device_id, .. }
+        | RuntimeEvent::SignalVerified { device_id, .. }
+        | RuntimeEvent::LeaseGranted { device_id, .. }
+        | RuntimeEvent::SourceMaterialized { device_id, .. }
+        | RuntimeEvent::IdentityResolved { device_id, .. }
+        | RuntimeEvent::LoopbackVerified { device_id, .. } => Some(*device_id),
+        _ => None,
+    }
+}
+
+impl Subscriber {
+    fn matches(&self, ev: &RuntimeEvent) -> bool {
+        if self.all {
+            return true;
+        }
+        match (&self.device, event_device(ev)) {
+            (Some(scope), Some(device)) => *scope == device,
+            _ => false,
+        }
+    }
+}
 
 /// internal 平面唯一事实消费边界（见模块文档）。线程安全经组合根
 /// `Arc<Mutex<InternalEventIntake>>` 装配（各驱动器 tick 短临界区）。
@@ -44,6 +130,8 @@ use crate::events::{RuntimeEvent, RuntimeEventLog};
 pub struct InternalEventIntake {
     log: Arc<RuntimeEventLog>,
     custody: CustodyObservations,
+    subscribers: HashMap<u64, Subscriber>,
+    next_subscriber: u64,
 }
 
 impl InternalEventIntake {
@@ -52,18 +140,61 @@ impl InternalEventIntake {
         Self {
             log,
             custody: observations_from_events(&[]),
+            subscribers: HashMap::new(),
+            next_subscriber: 1,
         }
     }
 
-    /// **唯一 drain 入口**: 排空 internal 平面 → 边界内 custody 全量恰一次
-    /// 累积（A2-7 桥提取规则）→ 返回 drained 批次供调用方本地 fold
-    /// （health / fault_trigger——非破坏性: 同一批事件对 custody 与调用方
-    /// 均可见, 互不抢事件）。
+    /// Subscribe to every event (global agent_state reducer).
+    pub(crate) fn subscribe_all(&mut self) -> EventSubscription {
+        self.subscribe(true, None)
+    }
+
+    /// Subscribe to canonical events carrying this device identity.
+    /// Only the GStreamer ingest watchdog uses per-device scope; other builds
+    /// still compile this module (global reducer uses `subscribe_all`).
+    #[allow(dead_code)]
+    pub(crate) fn subscribe_device(&mut self, device: Uuid) -> EventSubscription {
+        self.subscribe(false, Some(device))
+    }
+
+    fn subscribe(&mut self, all: bool, device: Option<Uuid>) -> EventSubscription {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = self.next_subscriber;
+        self.next_subscriber = self.next_subscriber.wrapping_add(1);
+        self.subscribers.insert(id, Subscriber { all, device, tx });
+        EventSubscription { id, rx }
+    }
+
+    pub(crate) fn unsubscribe(&mut self, id: u64) {
+        self.subscribers.remove(&id);
+    }
+
+    /// **唯一 drain 入口**: 排空 internal 平面 → 按身份 fan-out 到订阅队列
+    /// （全局 reducer 收全量; 每设备 watchdog 只收本设备事件）→ 边界内
+    /// custody 全量恰一次累积 → 返回 drained 批次（兼容既有调用方; 订阅者
+    /// 应从自己的队列读取，避免双消费）。
     pub fn consume(&mut self) -> Vec<RuntimeEvent> {
         let drained = self.log.drain();
+        self.route(&drained);
         let batch = observations_from_events(&drained);
         self.custody.failures.extend(batch.failures);
         drained
+    }
+
+    fn route(&mut self, drained: &[RuntimeEvent]) {
+        let mut dead = Vec::new();
+        for (id, subscriber) in &self.subscribers {
+            for ev in drained {
+                if subscriber.matches(ev) && subscriber.tx.send(ev.clone()).is_err() {
+                    dead.push(*id);
+                    break;
+                }
+            }
+        }
+        for id in dead {
+            self.subscribers.remove(&id);
+        }
     }
 
     /// custody 累积观测的只读访问（累积只增不改; 03-01-D/E/F 生产消费面
@@ -251,6 +382,86 @@ mod tests {
             intake.observations().failures.len(),
             2,
             "custody 不分区——全量恰一次"
+        );
+    }
+
+    // ── W2-EVENT-01：身份路由 / 单消费责任 / 订阅回收 ─────────────────────
+
+    #[test]
+    fn event_routing_01_device_scope_isolated_all_scope_gets_each_once() {
+        let log = Arc::new(RuntimeEventLog::new());
+        let intake = Arc::new(Mutex::new(InternalEventIntake::new(log.clone())));
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let sub_a = intake.lock().unwrap().subscribe_device(a);
+        let sub_all = intake.lock().unwrap().subscribe_all();
+
+        log.push(RuntimeEvent::PipelineFault {
+            pipeline: a,
+            summary: "a-fault".into(),
+            retryable: true,
+        });
+        log.push(RuntimeEvent::PipelineFault {
+            pipeline: b,
+            summary: "b-fault".into(),
+            retryable: true,
+        });
+        log.push(RuntimeEvent::SessionCreated { session_id: b });
+        log.push(RuntimeEvent::HardwareFault {
+            device_id: a,
+            summary: "a-hw".into(),
+        });
+        let _ = intake.lock().unwrap().consume();
+
+        let a_events = sub_a.drain();
+        assert_eq!(a_events.len(), 2, "device scope sees only its own events");
+        assert!(a_events.iter().all(|ev| match ev {
+            RuntimeEvent::PipelineFault { pipeline, .. } => *pipeline == a,
+            RuntimeEvent::HardwareFault { device_id, .. } => *device_id == a,
+            _ => false,
+        }));
+
+        let all_events = sub_all.drain();
+        assert_eq!(
+            all_events.len(),
+            4,
+            "global scope gets every event exactly once"
+        );
+        assert!(all_events.iter().any(
+            |ev| matches!(ev, RuntimeEvent::SessionCreated { session_id } if *session_id == b)
+        ));
+        // A session-scoped event without device identity must not leak into a
+        // device subscription, and a second drain is empty (no replay).
+        assert!(sub_a.drain().is_empty());
+        assert!(intake.lock().unwrap().consume().is_empty());
+    }
+
+    #[test]
+    fn event_routing_02_unsubscribe_prevents_dead_generation_delivery() {
+        let log = Arc::new(RuntimeEventLog::new());
+        let intake = Arc::new(Mutex::new(InternalEventIntake::new(log.clone())));
+        let device = Uuid::new_v4();
+        let sub = intake.lock().unwrap().subscribe_device(device);
+        let guard = SubscriptionGuard::new(intake.clone(), sub.id());
+
+        log.push(RuntimeEvent::PipelineFault {
+            pipeline: device,
+            summary: "before".into(),
+            retryable: true,
+        });
+        let _ = intake.lock().unwrap().consume();
+        assert_eq!(sub.drain().len(), 1);
+
+        drop(guard);
+        log.push(RuntimeEvent::PipelineFault {
+            pipeline: device,
+            summary: "after".into(),
+            retryable: true,
+        });
+        let _ = intake.lock().unwrap().consume();
+        assert!(
+            sub.drain().is_empty(),
+            "unsubscribed generation must receive no further events"
         );
     }
 }

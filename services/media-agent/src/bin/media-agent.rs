@@ -150,6 +150,13 @@ fn main() {
         let skip_decklink = false;
         #[cfg(feature = "gstreamer-backend")]
         if skip_decklink {
+            // W2-EVENT-01: one global health reducer for the whole process.
+            // Watchdogs now only consume identity-scoped evidence; agent_state
+            // is derived from the canonical event stream by this single owner.
+            media_agent::agent_health::spawn_agent_state_reducer(
+                event_intake.clone(),
+                agent_state.clone(),
+            );
             let plan = media_agent::pipeline::PipelinePlan::self_test();
             let ctrl: Arc<dyn MediaBackend> =
                 media_agent::registry::AdapterRegistry::build_media_backend().unwrap_or_else(|e| {
@@ -170,7 +177,6 @@ fn main() {
                             Uuid::nil(),
                             sup.clone(),
                             lm.clone(),
-                            agent_state.clone(),
                             event_sink.clone(),
                             event_intake.clone(),
                             "selftest".into(),
@@ -490,6 +496,12 @@ fn main() {
                     let media_tap_port = composition.2.clone();
                     let bridge_observation_port = composition.3.clone();
                     api_mgr = Some(mgr.clone());
+                    // W2-EVENT-01: single global health reducer (diagnostic
+                    // multi/single input); watchdogs no longer write agent_state.
+                    media_agent::agent_health::spawn_agent_state_reducer(
+                        event_intake.clone(),
+                        agent_state.clone(),
+                    );
                     let dev_uuid = Uuid::parse_str(&first_id).unwrap_or(Uuid::nil());
                     // bootstrap 占位租约让位: 真实会话租约接管排他性 (P0-7A)。
                     // Alpha-1: **全部**诊断输入设备的占位租约让位（多输入; 单输入行为不变）。
@@ -589,7 +601,6 @@ fn main() {
                                                     group_arc,
                                                     sup.clone(),
                                                     lm.clone(),
-                                                    agent_state.clone(),
                                                     event_sink.clone(),
                                                     event_intake.clone(),
                                                     // 03-01-E（R45）: 桥观测 view 注入
@@ -654,7 +665,6 @@ fn main() {
                                                 dev_uuid,
                                                 sup.clone(),
                                                 lm.clone(),
-                                                agent_state.clone(),
                                                 event_sink.clone(),
                                                 event_intake.clone(),
                                                 owner,
@@ -712,11 +722,16 @@ fn main() {
                             ctrl,
                             world.supervisor.clone(),
                             world.lease_manager.clone(),
-                            agent_state.clone(),
                             event_sink.clone(),
                             event_intake.clone(),
                         ),
                     ));
+                    // W2-EVENT-01: production GStreamer lane also uses the single
+                    // global reducer; per-watchdog agent_state writers are gone.
+                    media_agent::agent_health::spawn_agent_state_reducer(
+                        world.event_intake.clone(),
+                        agent_state.clone(),
+                    );
                     internal_mgr = Some(mgr.clone());
                     tracing::info!(
                         "production composition root ready: PortRegistry→ResourceRegistry→bundle→SessionManager 已构造 (零媒体启动), 会话命令经 internal Runtime Control (/internal/v1/agent) 显式触发; 生产监督工厂已接线 (start → ingest watchdog, stop hook 先 join)"
