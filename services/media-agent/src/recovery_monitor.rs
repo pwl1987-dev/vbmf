@@ -48,6 +48,10 @@ pub struct RecoveryMonitorHandle {
     /// TG-4 (INV-1): signal history input — set when a completed publisher
     /// connection reached SignalVerified; consumed by the exit attribution.
     signal_verified: Arc<AtomicBool>,
+    /// W1 audit: set when an exit event is observed; cleared only after a
+    /// successful recover. Late output-evidence from the dead child must not
+    /// reset the supervisor budget or overwrite ManualRequired.
+    signal_revoked: Arc<AtomicBool>,
 }
 
 impl RecoveryMonitorHandle {
@@ -68,6 +72,7 @@ impl RecoveryMonitorHandle {
             self.supervisor.lock().unwrap().register(self.watched);
         }
         self.signal_verified.store(false, Ordering::SeqCst);
+        self.signal_revoked.store(true, Ordering::SeqCst);
     }
 
     pub fn is_exited(&self) -> bool {
@@ -92,6 +97,27 @@ impl RecoveryMonitorHandle {
                 "signal-verified ignored: lease no longer held by this owner"
             );
             return;
+        }
+        if self.exited.load(Ordering::SeqCst) || self.signal_revoked.load(Ordering::SeqCst) {
+            tracing::warn!(
+                watched = %self.watched,
+                "signal-verified ignored: child generation already exited/revoked"
+            );
+            return;
+        }
+        {
+            let supervisor = self.supervisor.lock().unwrap();
+            if matches!(
+                supervisor.status(&self.watched),
+                Some(crate::supervisor::ProcessState::ManualRequired)
+                    | Some(crate::supervisor::ProcessState::Escalated)
+            ) {
+                tracing::warn!(
+                    watched = %self.watched,
+                    "signal-verified ignored: supervisor is in manual/escalated state"
+                );
+                return;
+            }
         }
         self.signal_verified.store(true, Ordering::SeqCst);
         let mut supervisor = self.supervisor.lock().unwrap();
@@ -223,6 +249,7 @@ fn spawn_with_key(
     let recoveries = Arc::new(AtomicU64::new(0));
     let exited = Arc::new(AtomicBool::new(false));
     let signal_verified = Arc::new(AtomicBool::new(false));
+    let signal_revoked = Arc::new(AtomicBool::new(false));
     let watched = match lease_key {
         LeaseKey::Device(device_id) => device_id,
         LeaseKey::Network(source_id) => source_id.0,
@@ -238,6 +265,7 @@ fn spawn_with_key(
         owner: owner.clone(),
         leases: leases.clone(),
         signal_verified: signal_verified.clone(),
+        signal_revoked: signal_revoked.clone(),
     });
     let join = thread::Builder::new()
         .name("vbmf-recovery-monitor".into())
@@ -253,11 +281,22 @@ fn spawn_with_key(
                 recoveries,
                 exited,
                 signal_verified,
+                signal_revoked,
                 owner,
                 interval,
             ),
             None => run(
-                backend, handle, lease_key, supervisor, leases, owner, stop, recoveries, exited,
+                backend,
+                handle,
+                lease_key,
+                supervisor,
+                leases,
+                owner,
+                stop,
+                recoveries,
+                exited,
+                signal_verified,
+                signal_revoked,
                 interval,
             ),
         })
@@ -276,23 +315,27 @@ fn run(
     stop: Arc<StopSignal>,
     recoveries: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
+    signal_verified: Arc<AtomicBool>,
+    signal_revoked: Arc<AtomicBool>,
     interval: Duration,
 ) {
     let device_id = match lease_key {
         LeaseKey::Device(device_id) => device_id,
         LeaseKey::Network(source_id) => source_id.0,
     };
+    let mut recover_pending = false;
     while !stop.wait_or_stopped(interval) {
         let events = backend.observe(&handle);
-        let Some(event) = events.into_iter().find(|event| {
+        let event = events.into_iter().find(|event| {
             event.handle == handle
                 && matches!(
                     event.kind,
                     PipelineBusEventKind::Error | PipelineBusEventKind::Eos
                 )
-        }) else {
+        });
+        if event.is_none() && !recover_pending {
             continue;
-        };
+        }
 
         // Ownership gate BEFORE any supervisor mutation: once another owner
         // holds the lease, this generation must not increment/clear/escalate
@@ -310,25 +353,39 @@ fn run(
             break;
         }
 
-        let Some(observation) = canonical_failure_observation(&event) else {
-            continue;
-        };
-        let canonical =
+        let action = if let Some(event) = event {
+            // Any observed exit revokes the old child generation's signal
+            // evidence: a late output probe must not reset the new budget.
+            signal_revoked.store(true, Ordering::SeqCst);
+            signal_verified.store(false, Ordering::SeqCst);
+            let Some(observation) = canonical_failure_observation(&event) else {
+                continue;
+            };
+            let canonical =
+                supervisor
+                    .lock()
+                    .unwrap()
+                    .ingest(EventSource::Upstream, device_id, &observation);
+            let Some(canonical) = canonical else {
+                continue;
+            };
+            if !fault_trigger_from_events(std::slice::from_ref(&canonical), device_id) {
+                continue;
+            }
             supervisor
                 .lock()
                 .unwrap()
-                .ingest(EventSource::Upstream, device_id, &observation);
-        let Some(canonical) = canonical else {
-            continue;
+                .report_failure(&device_id, None, None)
+        } else {
+            // Previous backend.recover failed; no new bus event will arrive for
+            // the dead generation. Re-report on the next tick so the budget /
+            // backoff / escalation still applies (mirrors watchdog retry).
+            supervisor
+                .lock()
+                .unwrap()
+                .report_failure(&device_id, None, None)
         };
-        if !fault_trigger_from_events(std::slice::from_ref(&canonical), device_id) {
-            continue;
-        }
 
-        let action = supervisor
-            .lock()
-            .unwrap()
-            .report_failure(&device_id, None, None);
         match action {
             Ok(SupervisorAction::Restart) => {
                 if !leases.is_key_valid_for(&lease_key, &owner) {
@@ -367,9 +424,45 @@ fn run(
                 if stop.wait_or_stopped(backoff) {
                     break;
                 }
+                // D8: revalidate immediately before recover, not only before
+                // the backoff sleep (lease/claim can change during backoff).
+                if leases
+                    .owner_of(&lease_key)
+                    .as_deref()
+                    .is_some_and(|current| current != owner)
+                {
+                    tracing::error!(
+                        device = %device_id,
+                        owner = %owner,
+                        "recovery monitor aborted: lease moved during backoff"
+                    );
+                    break;
+                }
+                if !leases.is_key_valid_for(&lease_key, &owner) {
+                    tracing::error!(
+                        device = %device_id,
+                        owner = %owner,
+                        "recovery monitor aborted: lease invalid after backoff"
+                    );
+                    let _ = supervisor.lock().unwrap().escalate(&device_id);
+                    break;
+                }
                 match backend.recover(&handle) {
                     Ok(()) => {
+                        if leases
+                            .owner_of(&lease_key)
+                            .as_deref()
+                            .is_some_and(|current| current != owner)
+                        {
+                            tracing::error!(
+                                device = %device_id,
+                                owner = %owner,
+                                "recovery completed after ownership moved; supervisor untouched"
+                            );
+                            break;
+                        }
                         recoveries.fetch_add(1, Ordering::SeqCst);
+                        signal_revoked.store(false, Ordering::SeqCst);
                         // 2026-12-10 复核（预算洗白）：recover 成功只代表进程/管线
                         // 重建完成，不代表采到信号。绝不在 spawn 成功时清预算，
                         // 否则 child 起来即崩的 flap 管线会 1s 无限重启。预算只由
@@ -378,16 +471,19 @@ fn run(
                             .lock()
                             .unwrap()
                             .report_restart_completed(&device_id);
+                        recover_pending = false;
                     }
                     Err(error) => {
                         tracing::error!(
                             device = %device_id,
                             handle = handle.0,
                             %error,
-                            "recovery monitor recover failed; escalating"
+                            "recovery monitor recover failed; retrying with budget/backoff"
                         );
-                        let _ = supervisor.lock().unwrap().escalate(&device_id);
-                        break;
+                        // The old child is gone and no new bus event will arrive;
+                        // keep the loop alive and re-report next tick until the
+                        // budget escalates or the operator stops.
+                        recover_pending = true;
                     }
                 }
             }
@@ -450,6 +546,7 @@ fn run_network(
     recoveries: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     signal_verified: Arc<AtomicBool>,
+    signal_revoked: Arc<AtomicBool>,
     owner: String,
     interval: Duration,
 ) {
@@ -457,18 +554,20 @@ fn run_network(
         return;
     };
     let device = source_id.0;
+    let mut recover_pending = false;
     while !stop.wait_or_stopped(interval) {
         let events = backend.observe(&handle);
-        let Some(event) = events.into_iter().find(|event| {
+        let event = events.into_iter().find(|event| {
             event.handle == handle
                 && matches!(
                     event.kind,
                     PipelineBusEventKind::Error | PipelineBusEventKind::Eos
                 )
-        }) else {
+        });
+        if event.is_none() && !recover_pending {
             // No exit event: the child is alive and listening (D7 Waiting).
             continue;
-        };
+        }
 
         // Same generation guard as the device path: a new owner means this
         // monitor has no authority over the shared supervisor entry anymore.
@@ -485,24 +584,37 @@ fn run_network(
             break;
         }
 
-        // Fail-closed parse: anything not positively the frozen vocabulary
-        // (including a reader failure) is UnknownExit → manual.
-        let observed =
-            network_exit_class_from_detail(&event.detail).unwrap_or(NetworkExitClass::UnknownExit);
-        let final_class = match observed {
-            NetworkExitClass::UnknownExit if signal_verified.load(Ordering::SeqCst) => {
-                // INV-1 positive attribution: exited child + a publisher had
-                // reached SignalVerified + no bind evidence ⇒ the publisher
-                // went away.
-                NetworkExitClass::PublisherDisconnected
-            }
-            other => other,
+        let action = if let Some(event) = event {
+            // Fail-closed parse: anything not positively the frozen vocabulary
+            // (including a reader failure) is UnknownExit → manual.
+            let observed = network_exit_class_from_detail(&event.detail)
+                .unwrap_or(NetworkExitClass::UnknownExit);
+            let final_class = match observed {
+                NetworkExitClass::UnknownExit if signal_verified.load(Ordering::SeqCst) => {
+                    // INV-1 positive attribution: exited child + a publisher had
+                    // reached SignalVerified + no bind evidence ⇒ the publisher
+                    // went away.
+                    NetworkExitClass::PublisherDisconnected
+                }
+                other => other,
+            };
+            // The old child generation is dead: late output evidence must not
+            // reset the budget. Keep the attribution read above before clearing.
+            signal_revoked.store(true, Ordering::SeqCst);
+            signal_verified.store(false, Ordering::SeqCst);
+            supervisor
+                .lock()
+                .unwrap()
+                .report_network_exit(&device, final_class)
+        } else {
+            // Previous recover failed; no new bus event will arrive. Re-report
+            // next tick so budget/backoff/escalation still applies.
+            supervisor
+                .lock()
+                .unwrap()
+                .report_failure(&device, None, None)
         };
 
-        let action = supervisor
-            .lock()
-            .unwrap()
-            .report_network_exit(&device, final_class);
         match action {
             Ok(SupervisorAction::Restart) => {
                 if !leases.is_key_valid_for(&lease_key, &owner) {
@@ -543,23 +655,67 @@ fn run_network(
                     // discard this restart generation entirely.
                     break;
                 }
+                // D8: revalidate immediately before recover, not only before
+                // the backoff sleep.
+                if leases
+                    .owner_of(&lease_key)
+                    .as_deref()
+                    .is_some_and(|current| current != owner)
+                {
+                    tracing::error!(
+                        device = %device,
+                        owner = %owner,
+                        "network recovery aborted: lease moved during backoff"
+                    );
+                    break;
+                }
+                if !leases.is_key_valid_for(&lease_key, &owner) {
+                    tracing::error!(
+                        device = %device,
+                        owner = %owner,
+                        "network recovery aborted: lease invalid after backoff"
+                    );
+                    let _ = supervisor.lock().unwrap().escalate(&device);
+                    break;
+                }
+                if !network_claim_held(&resources, source_id) {
+                    tracing::error!(
+                        device = %device,
+                        "network recovery aborted: registry claim lost during backoff"
+                    );
+                    let _ = supervisor.lock().unwrap().escalate(&device);
+                    break;
+                }
                 match backend.recover(&handle) {
                     Ok(()) => {
+                        if leases
+                            .owner_of(&lease_key)
+                            .as_deref()
+                            .is_some_and(|current| current != owner)
+                        {
+                            tracing::error!(
+                                device = %device,
+                                owner = %owner,
+                                "network recovery completed after ownership moved; supervisor untouched"
+                            );
+                            break;
+                        }
                         recoveries.fetch_add(1, Ordering::SeqCst);
                         // D8: a recreated listener does NOT reset the budget;
                         // the new listener must earn SignalVerified again.
                         signal_verified.store(false, Ordering::SeqCst);
+                        signal_revoked.store(false, Ordering::SeqCst);
                         let _ = supervisor.lock().unwrap().report_restart_completed(&device);
+                        recover_pending = false;
                     }
                     Err(error) => {
                         tracing::error!(
                             device = %device,
                             handle = handle.0,
                             %error,
-                            "network recovery monitor recover failed; escalating"
+                            "network recovery monitor recover failed; retrying with budget/backoff"
                         );
-                        let _ = supervisor.lock().unwrap().escalate(&device);
-                        break;
+                        recover_pending = true;
                     }
                 }
             }
@@ -583,6 +739,7 @@ mod tests {
     struct TestBackend {
         events: Mutex<Vec<PipelineBusEvent>>,
         recoveries: AtomicUsize,
+        recover_fail_remaining: AtomicUsize,
     }
 
     impl TestBackend {
@@ -590,6 +747,7 @@ mod tests {
             Self {
                 events: Mutex::new(Vec::new()),
                 recoveries: AtomicUsize::new(0),
+                recover_fail_remaining: AtomicUsize::new(0),
             }
         }
 
@@ -602,6 +760,10 @@ mod tests {
                 detail: "child exited".into(),
                 severity: BusSeverity::Error,
             });
+        }
+
+        fn deny_recover(&self, times: usize) {
+            self.recover_fail_remaining.store(times, Ordering::SeqCst);
         }
     }
 
@@ -619,6 +781,15 @@ mod tests {
             Ok(())
         }
         fn recover(&self, _handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
+            if self
+                .recover_fail_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(crate::pipeline::PipelineError::StartFailed(
+                    "injected recover failure".into(),
+                ));
+            }
             self.recoveries.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -687,6 +858,106 @@ mod tests {
         monitor.stop_and_join();
         assert!(monitor.is_exited());
         assert_eq!(backend.recoveries.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn recover_failure_retries_with_budget_instead_of_escalating_immediately() {
+        // W1 audit: the FFmpeg production lane has no watchdog. A single
+        // backend.recover failure used to escalate + exit the monitor, leaving
+        // a dead pipeline with no retry. It must now retry with budget/backoff.
+        let device = Uuid::new_v4();
+        let backend = Arc::new(TestBackend::new());
+        let leases = Arc::new(InMemoryLeaseManager::new());
+        leases
+            .acquire(&device, "session", Duration::from_secs(30))
+            .unwrap();
+        let (supervisor, _log) = supervisor(device);
+        let handle = PipelineHandle(77);
+        let monitor = spawn_with_interval(
+            backend.clone(),
+            handle,
+            device,
+            supervisor.clone(),
+            leases,
+            "session".into(),
+            Duration::from_millis(2),
+        );
+        backend.deny_recover(2);
+        backend.fail(handle);
+        wait_until(|| backend.recoveries.load(Ordering::SeqCst) == 1);
+        assert_eq!(
+            backend.recoveries.load(Ordering::SeqCst),
+            1,
+            "third recover attempt (after two injected failures) succeeds"
+        );
+        assert!(
+            !monitor.is_exited(),
+            "monitor must stay alive while retrying"
+        );
+        assert_ne!(
+            supervisor.lock().unwrap().status(&device),
+            Some(ProcessState::ManualRequired),
+            "two recover failures must not immediately escalate"
+        );
+        assert!(
+            supervisor
+                .lock()
+                .unwrap()
+                .attempts(&device)
+                .is_some_and(|a| a >= 3),
+            "each failed recover consumes budget"
+        );
+        monitor.stop_and_join();
+    }
+
+    #[test]
+    fn signal_verified_ignored_after_exit_revocation_or_manual_required() {
+        let device = Uuid::new_v4();
+        let backend = Arc::new(TestBackend::new());
+        let leases = Arc::new(InMemoryLeaseManager::new());
+        leases
+            .acquire(&device, "session", Duration::from_secs(30))
+            .unwrap();
+        let (supervisor, _log) = supervisor(device);
+        let monitor = spawn_with_interval(
+            backend.clone(),
+            PipelineHandle(88),
+            device,
+            supervisor.clone(),
+            leases,
+            "session".into(),
+            Duration::from_millis(20),
+        );
+        let _ = supervisor
+            .lock()
+            .unwrap()
+            .report_failure(&device, None, None);
+        assert_eq!(supervisor.lock().unwrap().attempts(&device), Some(1));
+
+        // A late probe from the dead child must not reset the budget.
+        monitor.signal_revoked.store(true, Ordering::SeqCst);
+        monitor.report_signal_verified();
+        assert_eq!(
+            supervisor.lock().unwrap().attempts(&device),
+            Some(1),
+            "revoked generation must not report Recovered"
+        );
+        assert_ne!(
+            supervisor.lock().unwrap().status(&device),
+            Some(ProcessState::Recovered)
+        );
+
+        // ManualRequired is terminal until operator stop; evidence must not
+        // overwrite it.
+        monitor.signal_revoked.store(false, Ordering::SeqCst);
+        let _ = supervisor.lock().unwrap().escalate(&device);
+        monitor.report_signal_verified();
+        assert_eq!(
+            supervisor.lock().unwrap().status(&device),
+            Some(ProcessState::ManualRequired),
+            "late evidence must not clear ManualRequired"
+        );
+        monitor.stop_and_join();
     }
 
     #[test]
