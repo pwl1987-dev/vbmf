@@ -248,6 +248,13 @@ struct SessionInner {
     session: MediaSession,
     /// 资源/租约 holder (= session_id.0)。
     holder: Uuid,
+    /// P1-2: backend.stop 已**确认死亡**的句柄。fail-closed 重试时跳过这些
+    /// 句柄（重复 stop 会被 backend 视为未知句柄，且绝不能再执行一次释放链）。
+    stopped_inputs: Vec<PipelineHandle>,
+    /// P1-2: stop hooks 已执行（at-most-once；重试不重复调用外部 hook）。
+    stop_hooks_ran: bool,
+    /// stop 链在途标记：区分“并发 stop”与“上次失败后的显式重试”。
+    stop_in_flight: bool,
 }
 
 /// D1 (RH-LC-01): start() CompletedStep 日志 — 每完成一步即追加;
@@ -464,6 +471,9 @@ impl SessionManager {
                     created_at: Self::now_ms() as i64,
                 },
                 holder,
+                stopped_inputs: Vec::new(),
+                stop_hooks_ran: false,
+                stop_in_flight: false,
             },
         );
 
@@ -973,16 +983,26 @@ impl SessionManager {
     /// 停止会话: Backend.stop → release allocation → release lease → release reservation
     /// → Releasing→Released (精确逆序)。double-stop 返回 InvalidTransition (close 幂等)。
     pub fn stop(&self, id: &SessionId) -> Result<(), SessionError> {
-        let (handles, holder, from_phase) = {
+        let (handles, holder, from_phase, retry, run_hooks) = {
             let mut guard = self.sessions.lock().unwrap();
             let inner = guard.get_mut(id).ok_or(SessionError::UnknownSession(*id))?;
             let from = inner.session.phase;
-            if from == SessionPhase::Released || from == SessionPhase::Stopping {
+            if from == SessionPhase::Released {
                 return Err(SessionError::InvalidTransition(format!(
                     "stop 需要活动相位, 实际 {from:?} (double-stop 防护)"
                 )));
             }
-            if !from.can_transition_to(SessionPhase::Stopping) {
+            let retry = from == SessionPhase::Stopping;
+            if retry {
+                // P1-2: 上一次 backend.stop 未确认进程死亡 → 资源保持占用
+                // (fail-closed)，允许显式重试；但并发 stop 仍在途时必须拒绝，
+                // 否则两条释放链会同时推进。
+                if inner.stop_in_flight {
+                    return Err(SessionError::InvalidTransition(
+                        "stop 已在进行中 (并发 stop 防护)".into(),
+                    ));
+                }
+            } else if !from.can_transition_to(SessionPhase::Stopping) {
                 // 与 set_phase 同语义：非法迁移经 SessionFailed 上报后拒绝（锁外 emit）。
                 let reason = format!("非法相位迁移 {from:?} → Stopping");
                 drop(guard);
@@ -991,57 +1011,121 @@ impl SessionManager {
                     reason: format!("{reason} (白名单拒绝)"),
                 });
                 return Err(SessionError::InvalidTransition(reason));
+            } else {
+                // 2026-12-10 复核（phase TOCTOU / 双 released）：检查与 Stopping
+                // 迁移必须在同一临界区完成——两个并发 stop 都能通过检查会重复
+                // 执行整条释放链并各发一次 released 事件。
+                inner.session.phase = SessionPhase::Stopping;
             }
-            // 2026-12-10 复核（phase TOCTOU / 双 released）：检查与 Stopping 迁移
-            // 必须在同一临界区完成。原实现先放锁快照、再 set_phase——两个并发
-            // stop 都能通过检查，重复执行整条释放链并各发一次 released 事件。
-            inner.session.phase = SessionPhase::Stopping;
+            inner.stop_in_flight = true;
+            let run_hooks = !inner.stop_hooks_ran;
             // Alpha-1: 全句柄逆序停止（多输入句柄表; 兼容回退单 pipeline 字段）。
-            let mut hs: Vec<PipelineHandle> =
-                inner.session.inputs.iter().map(|i| i.handle).collect();
+            // P1-2 重试: 只停尚未确认死亡的句柄。
+            let stopped = &inner.stopped_inputs;
+            let mut hs: Vec<PipelineHandle> = inner
+                .session
+                .inputs
+                .iter()
+                .map(|i| i.handle)
+                .filter(|h| !stopped.contains(h))
+                .collect();
             if hs.is_empty() {
                 if let Some(h) = inner.session.pipeline {
-                    hs.push(h);
+                    if !stopped.contains(&h) {
+                        hs.push(h);
+                    }
                 }
             }
-            (hs, inner.holder, from)
+            (hs, inner.holder, from, retry, run_hooks)
         };
-        // 与 set_phase 的发射语义保持一致（Stopping 迁移已在上方原子完成）。
-        self.emit(RuntimeEvent::SessionStateChanged {
-            session_id: id.0,
-            from: format!("{from_phase:?}").to_lowercase(),
-            to: "stopping".into(),
-        });
+        // 与 set_phase 的发射语义保持一致（Stopping 迁移已在上方原子完成；
+        // fail-closed 重试不重复发相位事件）。
+        if !retry {
+            self.emit(RuntimeEvent::SessionStateChanged {
+                session_id: id.0,
+                from: format!("{from_phase:?}").to_lowercase(),
+                to: "stopping".into(),
+            });
+        }
 
         // A2-8-02-E: 停止序首步——**本 Session** 的执行资源经抽象 hook 收尾
         // （Program Stop→Tap Detach **先于** Input Stop; SessionManager 不
         // 理解 hook 背后的资源形态）。**Session-scoped 关联表**（第八轮
         // P0: 只调用本 Session 注册的 hook——他 Session 的 program 资源
         // 不受牵连）。hook 失败只记录, 绝不截断后续停止/释放链。
-        {
-            let hook = self.stop_hooks.lock().unwrap().get(id).cloned();
-            if let Some(hook) = hook {
-                if let Err(e) = hook.on_session_stopping(id) {
+        // P1-2: hook 只执行一次（fail-closed 重试不再重复调用）。
+        if run_hooks {
+            {
+                let hook = self.stop_hooks.lock().unwrap().get(id).cloned();
+                if let Some(hook) = hook {
+                    if let Err(e) = hook.on_session_stopping(id) {
+                        tracing::warn!(
+                            session = %id.0,
+                            error = %e,
+                            "stop hook 失败; 仍继续输入停止与资源释放（不截断停止链）"
+                        );
+                    }
+                }
+            }
+            if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                inner.stop_hooks_ran = true;
+            }
+        }
+
+        // 逆序 1: Backend.stop。**P1-2 fail-closed**: 只有 backend 确认
+        // 进程/设备死亡，才允许释放 Session 层资源。任一失败 ⇒ 保持
+        // Stopping + allocation/lease/reservation，等下一次 stop() 重试
+        // （绝不在旧进程可能仍拉流时放行下一次 Start —— 双采）。
+        let mut failures: Vec<(PipelineHandle, crate::pipeline::PipelineError)> = Vec::new();
+        let mut confirmed: Vec<PipelineHandle> = Vec::new();
+        for h in handles.iter().rev() {
+            match self.backend.stop(h) {
+                Ok(()) => confirmed.push(*h),
+                Err(e) => {
                     tracing::warn!(
-                        session = %id.0,
                         error = %e,
-                        "stop hook 失败; 仍继续输入停止与资源释放（不截断停止链）"
+                        "backend.stop 未确认进程/设备死亡; 资源保持占用 (fail-closed)"
                     );
+                    failures.push((*h, e));
+                }
+            }
+        }
+        {
+            let mut guard = self.sessions.lock().unwrap();
+            if let Some(inner) = guard.get_mut(id) {
+                for h in confirmed {
+                    if !inner.stopped_inputs.contains(&h) {
+                        inner.stopped_inputs.push(h);
+                    }
+                }
+                if let Some((_, e)) = failures.first() {
+                    inner.session.health.last_error = Some(format!("backend.stop: {e}"));
                 }
             }
         }
 
-        // 逆序 1 (Alpha-1: 全句柄逆序): Backend.stop。**P0-2**: stop 失败只记录,
-        // **绝不截断后续释放链** — Session 层资源 (allocation/lease/reservation)
-        // 无论 backend 结果如何都必须归还, 否则停止失败会让整个资源生命周期卡死。
-        let mut stop_error: Option<crate::pipeline::PipelineError> = None;
-        for h in handles.iter().rev() {
-            if let Err(e) = self.backend.stop(h) {
-                tracing::warn!(error = %e, "backend.stop 失败; 仍继续释放 Session 层资源 (P0-2)");
-                stop_error = Some(e);
+        if !failures.is_empty() {
+            // fail-closed 收尾：不释放 allocation/lease/reservation、不迁移
+            // Released、不清 inputs；保持 Stopping，并允许后续 stop() 重试。
+            if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                inner.stop_in_flight = false;
             }
+            let detail = failures
+                .iter()
+                .map(|(h, e)| format!("{h:?}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.emit(RuntimeEvent::SessionFailed {
+                session_id: id.0,
+                reason: format!(
+                    "backend.stop 未确认 {} 个句柄死亡; allocation/lease/reservation 保持占用 (fail-closed, 可重试 stop): {detail}",
+                    failures.len()
+                ),
+            });
+            return Err(SessionError::Pipeline(failures.remove(0).1));
         }
-        // 逆序 2: release allocation。
+
+        // 逆序 2: release allocation（全部句柄确认死亡后才执行）。
         self.resources.release_allocation(holder);
         // 逆序 3+4: lease + reservation 兜底。
         self.rollback_lease_and_reservation(id, &holder);
@@ -1053,12 +1137,20 @@ impl SessionManager {
             inner.session.pipeline = None;
             // Alpha-1: 句柄表同步清空（released 投影诚实——无活动输入）。
             inner.session.inputs = Vec::new();
-            if let Some(e) = &stop_error {
-                inner.session.health.last_error = Some(format!("backend.stop: {e}"));
+            inner.stopped_inputs.clear();
+            if let Err(e) =
+                Self::transition_state(&mut inner.session.state, SessionState::Releasing)
+            {
+                inner.stop_in_flight = false;
+                return Err(e);
             }
-            Self::transition_state(&mut inner.session.state, SessionState::Releasing)?;
         }
-        self.set_phase(id, SessionPhase::Released)?;
+        if let Err(e) = self.set_phase(id, SessionPhase::Released) {
+            if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                inner.stop_in_flight = false;
+            }
+            return Err(e);
+        }
         {
             let mut guard = self.sessions.lock().unwrap();
             // 2026-12-10 复核（stop/close 竞态）：set_phase 放锁后并发 close 可移除
@@ -1066,6 +1158,7 @@ impl SessionManager {
             // 相位终态已达成，粗态迁移对已移除会话无观察面——幂等跳过。
             if let Some(inner) = guard.get_mut(id) {
                 Self::transition_state(&mut inner.session.state, SessionState::Released)?;
+                inner.stop_in_flight = false;
             }
         }
         self.emit(RuntimeEvent::SessionStateChanged {
@@ -1076,11 +1169,6 @@ impl SessionManager {
         // A2-8-02-E（第八轮 E-5）: 停止完成——移除本 Session 的 hook 条目
         //（防 Runtime 引用残留; 他 Session 条目不受影响）。
         self.stop_hooks.lock().unwrap().remove(id);
-        // P0-2: 全部释放已完成 — stop 失败在此上报 (错误不吞, 资源不卡;
-        // 会话终态 Released, 停止失败详情在 health.last_error)。
-        if let Some(e) = stop_error {
-            return Err(e.into());
-        }
         Ok(())
     }
 
@@ -2495,6 +2583,8 @@ mod tests {
         /// RH-LC-01: 首句柄启动成功后注入失败（多输入部分启动 journal 回滚测试）。
         StartSecond,
         Stop,
+        /// P1-2: 仅第一次 stop 调用失败（验证 fail-closed 后显式重试）。
+        StopOnce,
         /// Alpha-1: 从不失败（多句柄 stop 计数测试载体）。
         Never,
     }
@@ -2560,9 +2650,9 @@ mod tests {
         }
         fn stop(&self, handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
             self.stop_called.store(true, Ordering::SeqCst);
-            self.stops.fetch_add(1, Ordering::SeqCst);
+            let call = self.stops.fetch_add(1, Ordering::SeqCst);
             self.stop_order.lock().unwrap().push(handle.0);
-            if self.fail_at == FailAt::Stop {
+            if self.fail_at == FailAt::Stop || (self.fail_at == FailAt::StopOnce && call == 0) {
                 return Err(crate::pipeline::PipelineError::StopFailed(
                     "injected stop failure".into(),
                 ));
@@ -3091,13 +3181,15 @@ mod tests {
     }
 
     #[test]
-    fn session_rt_01_stop_failure_still_releases_everything() {
-        // P0-2: Backend.stop 失败 → 不得截断释放链 — allocation/lease/reservation 全部归还,
-        // 会话终态 Released + last_error 记录, 错误在完全释放后上报。
+    fn session_rt_01_stop_failure_keeps_resources_fail_closed_until_retry() {
+        // P1-2: backend.stop 未确认进程/设备死亡 ⇒ 绝不释放 allocation/lease/
+        // reservation；会话保持 Stopping（可显式重试），粗态不得 Released。
+        // 重试只停未确认句柄，成功后完整释放且 hook 不重复调用。
         let devices = mock_devices();
         let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let backend = FailingBackend::new(FailAt::StopOnce);
         let mgr = manager_with(
-            FailingBackend::new(FailAt::Stop),
+            backend.clone(),
             &devices,
             lm.clone(),
             SessionTuning::default(),
@@ -3105,19 +3197,59 @@ mod tests {
         let sid = mgr.create(intent_for(&devices[0])).expect("create 应通过");
         mgr.start(&sid)
             .expect("start 应成功 (Stop 注入不影响 start)");
-        let err = mgr.stop(&sid).expect_err("stop 注入失败应上报");
+        let spy = Arc::new(SpyStopHook {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail: false,
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        mgr.register_stop_hook(&sid, spy.clone());
+
+        let err = mgr.stop(&sid).expect_err("首次 stop 未确认死亡必须上报");
         assert!(matches!(err, SessionError::Pipeline(_)));
-        let s = mgr.status(&sid).expect("会话保留 (Released)");
-        assert_eq!(s.state, SessionState::Released);
-        assert_eq!(s.phase, SessionPhase::Released);
-        assert!(s.pipeline.is_none());
+        let s = mgr.status(&sid).expect("会话保留");
+        assert_eq!(s.phase, SessionPhase::Stopping, "失败后保持 Stopping");
+        assert_eq!(
+            s.state,
+            SessionState::Running,
+            "未确认停止前粗态不得 Released"
+        );
+        assert!(!s.leases.is_empty(), "租约必须保持占用（防双采）");
         assert!(s.health.last_error.is_some(), "stop 失败记入 health");
+        mgr.resources.with_inner(|reg| {
+            for r in &reg.resources {
+                assert_eq!(
+                    r.state,
+                    crate::resource::ResourceState::Allocated,
+                    "资源必须保持分配 (fail-closed): {}",
+                    r.name
+                );
+            }
+        });
+        assert!(!lm.health().is_empty(), "租约仍在租约表中");
+        assert_eq!(
+            spy.calls.load(Ordering::SeqCst),
+            1,
+            "hook 只执行一次 (重试不重复调用)"
+        );
+
+        mgr.stop(&sid).expect("显式重试应成功");
+        let s = mgr.status(&sid).expect("会话保留");
+        assert_eq!(s.phase, SessionPhase::Released);
+        assert_eq!(s.state, SessionState::Released);
+        assert!(s.leases.is_empty(), "确认死亡后才归还租约");
         assert_zero_orphans(&mgr, &lm);
+        assert_eq!(spy.calls.load(Ordering::SeqCst), 1, "重试不得重复调用 hook");
+        assert_eq!(
+            backend.stops.load(Ordering::SeqCst),
+            2,
+            "重试只停未确认句柄 (恰一次)"
+        );
     }
 
     #[test]
-    fn resource_rt_01_stop_failure_multi_resource_still_releases() {
-        // P0-2 × 多资源: stop 失败时多资源会话仍必须全部归还 (生命周期失败矩阵)。
+    fn resource_rt_01_stop_failure_multi_resource_holds_everything_fail_closed() {
+        // P1-2 × 多资源: 任一 backend.stop 未确认死亡 ⇒ 全部资源保持占用
+        // (宁可设备占用待人工/重试, 不可归还租约后双采)。
         let devices: Vec<DeviceInfo> = MockProviderB
             .discover()
             .expect("mock discover")
@@ -3137,18 +3269,19 @@ mod tests {
         mgr.start(&sid).expect("多资源 start 应成功");
         assert!(mgr.stop(&sid).is_err(), "stop 注入失败应上报");
         let s = mgr.status(&sid).expect("会话保留");
-        assert_eq!(s.state, SessionState::Released);
-        assert!(s.leases.is_empty(), "stop 失败后租约必须已归还");
+        assert_eq!(s.phase, SessionPhase::Stopping);
+        assert_eq!(s.state, SessionState::Running);
+        assert!(!s.leases.is_empty(), "stop 失败后租约必须保持占用");
         mgr.resources.with_inner(|reg| {
             for r in &reg.resources {
                 assert_eq!(
                     r.state,
-                    crate::resource::ResourceState::Available,
-                    "多资源全部归还"
+                    crate::resource::ResourceState::Allocated,
+                    "多资源全部保持分配 (fail-closed)"
                 );
             }
         });
-        assert_zero_orphans(&mgr, &lm);
+        assert!(!lm.health().is_empty(), "租约仍在租约表中");
     }
 
     #[test]

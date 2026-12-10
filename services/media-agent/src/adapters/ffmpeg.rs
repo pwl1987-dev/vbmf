@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 // ── RF-SRC-RTMP-02 TG-3 (plan D9): bounded stderr capture ─────────────────────
@@ -375,6 +375,11 @@ impl FFmpegBackend {
         match output.kind {
             OutputKind::Hls => {
                 let playlist = PathBuf::from(&output.target).join("index.m3u8");
+                // P1-5: recover/进程重启后分片序号必须续接，否则新进程从
+                // seg00000 重写、覆盖 player 仍在拉取的旧分片；`omit_endlist`
+                // 保证 playlist 不会在非终态停止时被判流结束（下次 append_list
+                // 可继续追加）。起点取磁盘最大序号 + 1，绝不覆盖既有文件。
+                let start_number = crate::pipeline::next_hls_segment_number(&output.target);
                 cmd.args([
                     "-c:v",
                     "libx264",
@@ -397,9 +402,11 @@ impl FFmpegBackend {
                     "-hls_list_size",
                     "5",
                     "-hls_flags",
-                    "delete_segments+append_list",
-                    "-hls_segment_filename",
+                    "delete_segments+append_list+omit_endlist",
+                    "-start_number",
                 ])
+                .arg(start_number.to_string())
+                .arg("-hls_segment_filename")
                 .arg(PathBuf::from(&output.target).join("seg%05d.ts"))
                 .arg(playlist);
             }
@@ -581,13 +588,61 @@ impl FFmpegBackend {
         Ok((child, reader_parts))
     }
 
+    /// 停止宽限：SIGTERM 后给 ffmpeg 收尾当前分片（HLS 连续性）的时间；
+    /// 超过则 SIGKILL，再等 KILL 宽限确认进程真实死亡。
+    const TERM_GRACE: Duration = Duration::from_secs(3);
+    const KILL_GRACE: Duration = Duration::from_secs(2);
+
+    fn wait_exit(child: &mut Child, grace: Duration) -> std::io::Result<bool> {
+        let start = Instant::now();
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(true);
+            }
+            if start.elapsed() >= grace {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// P1-2: stop/recover 必须**确认进程死亡**才允许上层释放 allocation/租约。
+    /// 先 SIGTERM（让 ffmpeg 写 trailer/收尾分片），宽限后 SIGKILL，再宽限仍
+    /// 存活则返回错误——调用方保留实例，SessionManager 保持资源占用，绝不
+    /// 在旧进程可能仍拉流时放行下一次 Start（双采）。
     fn terminate(child: &mut Child) -> std::io::Result<()> {
         if child.try_wait()?.is_some() {
             return Ok(());
         }
-        child.kill()?;
-        let _ = child.wait()?;
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: ffmpeg 子进程由本进程 spawn，pid 在 wait 前有效；signal 只
+            // 作用于该 pid（不扩展进程组——ffmpeg 本身不派生子进程）。
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            if Self::wait_exit(child, Self::TERM_GRACE)? {
+                return Ok(());
+            }
+        }
+        if let Err(e) = child.kill() {
+            // 竞态：SIGTERM 后已退出但尚未 reap。
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        if Self::wait_exit(child, Self::KILL_GRACE)? {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "ffmpeg pid {} survived SIGKILL for {:?} (still alive; resources must stay held)",
+                child.id(),
+                Self::KILL_GRACE
+            ),
+        ))
     }
 
     fn event(
@@ -1135,20 +1190,34 @@ mod tests {
 
     #[test]
     fn ffmpeg_rt_03_hls_output_argv_is_backend_owned() {
+        // P1-5: 分片序号从磁盘最大号续接；playlist 不写 ENDLIST（live 连续）。
+        let dir = std::env::temp_dir().join(format!(
+            "vbmf-hls-cont-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create hls dir");
+        fs::write(dir.join("seg00000.ts"), b"x").unwrap();
+        fs::write(dir.join("seg00041.ts"), b"x").unwrap();
+        fs::write(dir.join("seg-bad.ts"), b"x").unwrap();
         let mut plan = PipelinePlan::self_test();
-        plan.outputs = vec![output_plan(OutputKind::Hls, "/tmp/vbmf-rf-ff-02-hls")];
+        plan.outputs = vec![output_plan(
+            OutputKind::Hls,
+            dir.to_str().expect("utf8 temp dir"),
+        )];
         let args = command_args(&plan);
         assert!(args.windows(2).any(|w| w == ["-f", "hls"]));
         assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(args.windows(2).any(|w| w == ["-b:a", "128000"]));
+        assert!(args.windows(2).any(|w| w == ["-start_number", "42"]));
         assert!(args
-            .iter()
-            .any(|arg| arg == "/tmp/vbmf-rf-ff-02-hls/index.m3u8"));
-        assert!(args
-            .iter()
-            .any(|arg| arg == "/tmp/vbmf-rf-ff-02-hls/seg%05d.ts"));
+            .windows(2)
+            .any(|w| w == ["-hls_flags", "delete_segments+append_list+omit_endlist"]));
+        assert!(args.iter().any(|arg| arg.ends_with("index.m3u8")));
+        assert!(args.iter().any(|arg| arg.ends_with("seg%05d.ts")));
         assert!(!args.iter().any(|arg| arg == "sh" || arg == "-c"));
         assert!(!args.windows(2).any(|w| w == ["-f", "null"]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1315,6 +1384,30 @@ mod tests {
             "terminal event must be one-shot"
         );
         backend.stop(&handle).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_rt_01_stop_is_bounded_even_when_child_ignores_sigterm() {
+        // P1-2: SIGTERM 被忽略时必须升级 SIGKILL 并在宽限内确认死亡；
+        // `exec` 让 shell 被 sleep 替换（SIG_IGN 跨 exec 保留），确保
+        // terminate 的信号作用在真正存活的目标进程上。
+        let backend =
+            FFmpegBackend::with_test_command("/bin/sh", &["-c", "trap '' TERM; exec sleep 1000"]);
+        let handle = backend.instantiate(&PipelinePlan::self_test()).unwrap();
+        backend.start(&handle).unwrap();
+        let pid = backend.child_pid(&handle).expect("child pid");
+        let started = std::time::Instant::now();
+        backend
+            .stop(&handle)
+            .expect("SIGKILL fallback must reap child");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "stop must be bounded, took {:?}",
+            started.elapsed()
+        );
+        #[cfg(target_os = "linux")]
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
     #[test]
