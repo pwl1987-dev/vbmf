@@ -19,7 +19,9 @@
 //! 切换只经显式 Intent→ExecutionGroup→Adapter 链）。
 
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+use std::thread::JoinHandle;
 
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
 use uuid::Uuid;
@@ -27,10 +29,65 @@ use uuid::Uuid;
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
 use crate::contracts::backend::MediaBackend;
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+use crate::session::SessionStopHook;
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+use crate::stop_signal::StopSignal;
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
 use crate::{events, health, lease, supervisor};
 
+/// 生产监督句柄：可停止、可 join，并在 stop 时按 owner 清预算。
+///
+/// 不实现 Drop：自测/诊断手工接线的调用方可以丢弃句柄而让线程按既有
+/// “health 注销即退出”后路继续运行；生产路径由 SessionManager 的 stop hook
+/// 显式 `stop_and_join`。
 #[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
-#[allow(clippy::too_many_arguments)] // P0-7D: +sink 事件接线 + 03-01-B intake 唯一 drain 边界 (watchdog 装配参数, 非领域 API)
+pub struct IngestWatchdogHandle {
+    stop: Arc<StopSignal>,
+    join: Mutex<Option<JoinHandle<()>>>,
+    pipeline: crate::pipeline::PipelineHandle,
+    device_id: Uuid,
+    owner: String,
+    supervisor: Arc<Mutex<supervisor::Supervisor>>,
+    leases: Arc<lease::InMemoryLeaseManager>,
+    agent_state: Arc<Mutex<health::AgentState>>,
+}
+
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+impl IngestWatchdogHandle {
+    pub fn stop_and_join(&self) {
+        self.stop.request();
+        let join = self.join.lock().unwrap().take();
+        if let Some(join) = join {
+            if join.thread().id() != std::thread::current().id() {
+                let _ = join.join();
+            }
+        }
+        // 只有仍是租约 owner 才清共享 Supervisor 预算——旧 session 的句柄
+        // 在设备被新 owner 接管后不得清掉新会话的 attempts/ManualRequired。
+        if self.leases.is_key_valid_for(
+            &crate::source::LeaseKey::Device(self.device_id),
+            &self.owner,
+        ) {
+            self.supervisor.lock().unwrap().register(self.device_id);
+        }
+        // 最后一个 gstreamer 管线注销后 agent 不再采集中；多个会话时由
+        // “仍有其他 health 条目”守卫，避免一个会话 stop 把另一个拉回 Ready。
+        if !crate::pipeline_events::other_health_exists(&self.pipeline) {
+            *self.agent_state.lock().unwrap() = health::AgentState::Ready;
+        }
+    }
+}
+
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+impl SessionStopHook for IngestWatchdogHandle {
+    fn on_session_stopping(&self, _id: &crate::session::SessionId) -> Result<(), String> {
+        self.stop_and_join();
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_ingest_watchdog(
     ctrl: Arc<dyn MediaBackend>,
     handle: crate::pipeline::PipelineHandle,
@@ -40,8 +97,19 @@ pub fn spawn_ingest_watchdog(
     agent_state: Arc<std::sync::Mutex<health::AgentState>>,
     sink: Arc<dyn events::RuntimeEventSink>,
     intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
-) {
-    std::thread::spawn(move || {
+    owner: String,
+) -> Arc<IngestWatchdogHandle> {
+    let stop = Arc::new(StopSignal::new());
+    let thread_stop = stop.clone();
+    let thread_owner = owner.clone();
+    let handle_sup = sup.clone();
+    let handle_lm = lm.clone();
+    let handle_agent_state = agent_state.clone();
+    let join = std::thread::Builder::new()
+        .name(format!("vbmf-ingest-watchdog-{}", handle.0))
+        .spawn(move || {
+        let watch_stop = thread_stop;
+        let owner = thread_owner;
         // A1/A2 在 start 前已由 materialize (身份解析) + lm.is_valid (租约) 保证, 否则不会进 watchdog.
         let _stability_window = std::time::Duration::from_secs(10); // MEDIA-RT-01C 验收窗口
         let mut prev_video = 0u64;
@@ -52,13 +120,29 @@ pub fn spawn_ingest_watchdog(
         // 置位后下一 tick 重新走 report_failure（预算递增→backoff→再 recover），
         // 直到成功或 Escalate；Escalate 是人工处置态，停止自动重试防日志刷屏。
         let mut recover_pending = false;
-        // P0-7D-1.3: reducer 折叠上下文 — bootstrap = 当前实际态 (构造期/乐观写入是输入初值);
-        // 环内命令式 agent_state 散写全部收敛为 drain internal → reduce → 写回。
-        let mut health_fold = crate::health::HealthFold::bootstrap(*agent_state.lock().unwrap());
+        // 2026-12-10 复核（Escalate 后每 tick 重报）：ManualRequired 是人工处置态，
+        // 必须闩锁到真实健康 (pass) 或 operator stop；否则 has_error 常真会每
+        // 500ms 递增预算/重发 HealthChanged。
+        let mut manual_latched = false;
+        // 2026-12-10 复核（跨会话污染）：watchdog 在本会话 backend.start 之后才
+        // 创建，internal intake 里可能残留上一会话的 SessionFailed/Released/
+        // HealthChanged。整段重放会让旧 Degraded 按优先级格永久压住新会话的
+        // Capturing（SignalVerified 只 elevate、不下压）。本代视图从“本会话
+        // Starting、恰好一个活跃会话”开始；历史只留在 projection log。
+        let _ = intake.lock().unwrap().consume();
+        let mut health_fold = crate::health::HealthFold {
+            agent: crate::health::AgentState::Starting,
+            active_sessions: 1,
+        };
         // P0-7D-2.1: SignalVerified 点亮闩锁 (a4 信号检出翻真只发一次)。
         let mut signal_latched = false;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // 可中断睡眠：Session stop hook 先于 backend.stop 调用，必须能在
+            // 一个 tick 内退出，不得因 backoff 阻塞整条停止链。
+            if watch_stop.wait_or_stopped(std::time::Duration::from_millis(500)) {
+                tracing::info!(handle = %handle.0, "ingest watchdog 收到 stop 信号，退出");
+                break;
+            }
             // 2026-12-10 复核（单管线 watchdog 无停止机制）：stop 会注销 health 条目。
             // 条目消失 = 会话已停止/管线已退役，本线程必须退出——否则每个已停会话
             // 永久泄漏一个 500ms 轮询线程，并继续消费共享 intake 里同设备新会话的
@@ -179,16 +263,47 @@ pub fn spawn_ingest_watchdog(
             // RH-BUS-02 (review fix): Error/EOS 走上方 canonical ingest 路径, 由
             // fault_from_events（drained PipelineFault, exact device_uuid）触发——
             // raw Bus 事件谓词删除, 决策真路径唯一。
-            if has_error || fault_from_events || recover_pending {
+            if manual_latched {
+                // ManualRequired 是人工处置态：闩锁到真实健康 (pass) 或 operator
+                // stop，绝不因 has_error 常真而每 tick 递增预算/重发事件。
+                if pass {
+                    manual_latched = false;
+                    let mut s = sup.lock().unwrap();
+                    if s.attempts(&device_uuid).is_some_and(|a| a > 0) {
+                        s.report_recovered(&device_uuid).ok();
+                    }
+                    tracing::warn!(
+                        handle = %handle.0,
+                        "MEDIA-RT-01: ManualRequired 后重新取得完整健康证据，解除闩锁"
+                    );
+                }
+            } else if has_error || fault_from_events || recover_pending {
                 match sup
                     .lock()
                     .unwrap()
                     .report_failure(&device_uuid, None, decision_attributed)
                 {
                     Ok(supervisor::SupervisorAction::Restart) => {
-                        // Lease→Pipeline: recover 前必须重校租约仍在有效期内 (MEDIA-03 排他不变量).
-                        if !lm.is_valid(&device_uuid) {
-                            tracing::error!(device = %device_uuid, "recover 中止: lease 失效 (排他不变量)");
+                        // Lease→Pipeline: recover 前必须重校租约仍在有效期内 **且
+                        // owner 仍是本会话** (2026-12-10：存在性校验会让 A 的旧
+                        // 监督在 B 接管设备后 recover A 的旧句柄 → 双采/误恢复)。
+                        let key = crate::source::LeaseKey::Device(device_uuid);
+                        if !lm.is_key_valid_for(&key, &owner) {
+                            if lm
+                                .owner_of(&key)
+                                .as_deref()
+                                .is_some_and(|current| current != owner)
+                            {
+                                // 新 owner 已接管：退出且绝不改写共享 Supervisor
+                                // （否则会把新会话的预算/状态打成 ManualRequired）。
+                                tracing::error!(
+                                    device = %device_uuid,
+                                    owner = %owner,
+                                    "recover 中止: 租约已由其他 owner 持有; 本代监督退出"
+                                );
+                                break;
+                            }
+                            tracing::error!(device = %device_uuid, owner = %owner, "recover 中止: lease 失效 (排他不变量)");
                             // P0-7D: 状态迁移必随事件 — 经 sink 发 HealthChanged (决策平面词表),
                             // 由 reducer 折叠派生 (替代原命令式直写)。
                             sink.emit(events::RuntimeEvent::HealthChanged {
@@ -197,35 +312,41 @@ pub fn spawn_ingest_watchdog(
                             });
                             // 租约失效是人工处置态：停止自动重试（否则每 tick 重发事件）。
                             recover_pending = false;
-                            continue;
-                        }
-                        let backoff = sup.lock().unwrap().backoff(&device_uuid);
-                        let _ = sup.lock().unwrap().begin_restart(&device_uuid);
-                        std::thread::sleep(backoff);
-                        match ctrl.recover(&handle) {
-                            Ok(()) => {
-                                // 2026-12-09 复核（重启风暴修复）：recover 成功只回到 Running，
-                                // 绝不清预算——否则 flap 管线「spawn 成功→attempts=0→backoff 1s」
-                                // 每秒重启永不 Escalate。预算只在 signal-verified(pass) 或
-                                // operator stop/close 时清零（与 report_restart_completed 契约一致）。
-                                sup.lock()
-                                    .unwrap()
-                                    .report_restart_completed(&device_uuid)
-                                    .ok();
-                                recover_pending = false;
-                                tracing::warn!(handle = %handle.0, "MEDIA-RT-01 watchdog: recover 成功 (spawn 完成, 待 signal-verified 再清预算)");
+                            manual_latched = true;
+                        } else {
+                            let backoff = sup.lock().unwrap().backoff(&device_uuid);
+                            let _ = sup.lock().unwrap().begin_restart(&device_uuid);
+                            // 可中断 backoff：stop hook 不能等满 60s。
+                            if watch_stop.wait_or_stopped(backoff) {
+                                break;
                             }
-                            Err(e) => {
-                                // 重建失败：下 tick 继续 report_failure（预算/backoff/升级），
-                                // 否则本线程再无触发源，管线死亡被静默吞掉。
-                                recover_pending = true;
-                                tracing::error!(error = %e, "recover 失败 (下 tick 重试/升级)");
+                            match ctrl.recover(&handle) {
+                                Ok(()) => {
+                                    // 2026-12-09 复核（重启风暴修复）：recover 成功只回到 Running，
+                                    // 绝不清预算——否则 flap 管线「spawn 成功→attempts=0→backoff 1s」
+                                    // 每秒重启永不 Escalate。预算只在 signal-verified(pass) 或
+                                    // operator stop/close 时清零（与 report_restart_completed 契约一致）。
+                                    sup.lock()
+                                        .unwrap()
+                                        .report_restart_completed(&device_uuid)
+                                        .ok();
+                                    recover_pending = false;
+                                    tracing::warn!(handle = %handle.0, "MEDIA-RT-01 watchdog: recover 成功 (spawn 完成, 待 signal-verified 再清预算)");
+                                }
+                                Err(e) => {
+                                    // 重建失败：下 tick 继续 report_failure（预算/backoff/升级），
+                                    // 否则本线程再无触发源，管线死亡被静默吞掉。
+                                    recover_pending = true;
+                                    tracing::error!(error = %e, "recover 失败 (下 tick 重试/升级)");
+                                }
                             }
                         }
                     }
                     Ok(supervisor::SupervisorAction::Escalate) => {
-                        // 人工处置态：停止自动重试（否则每 500ms 刷新 Escalate 日志）。
+                        // 人工处置态：闩锁到真实健康或 operator stop（否则每
+                        // 500ms 刷新 Escalate 日志并继续递增预算）。
                         recover_pending = false;
+                        manual_latched = true;
                         tracing::error!(handle = %handle.0, "MEDIA-RT-01 watchdog: Escalate (MANUAL_REQUIRED)");
                         // P0-7D: report_failure Escalate 路径已发 HealthChanged{manual_required},
                         // ManualRequired 由 reducer 派生 (原命令式直写删除)。
@@ -280,7 +401,18 @@ pub fn spawn_ingest_watchdog(
             }
             tick += 1;
         }
-    });
+        })
+        .expect("ingest watchdog thread must start");
+    Arc::new(IngestWatchdogHandle {
+        stop,
+        join: Mutex::new(Some(join)),
+        pipeline: handle,
+        device_id: device_uuid,
+        owner,
+        supervisor: handle_sup,
+        leases: handle_lm,
+        agent_state: handle_agent_state,
+    })
 }
 
 // === A2-8-01: Execution Group 观测折叠（MultiInputWatchdog 核心; 纯函数） ===

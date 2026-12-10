@@ -514,6 +514,12 @@ fn run_rtmp_source() {
         ));
     }
     let handle = running.pipeline.expect("running source pipeline");
+    let owner = running
+        .runtime_leases
+        .iter()
+        .find(|lease| lease.key == crate::source::LeaseKey::Network(source_id))
+        .map(|lease| lease.owner.clone())
+        .unwrap_or_else(|| fail("RTMP source session has no network lease owner"));
     let old_consumer_pid = composition
         .process_inspector
         .running_child_pid(&handle)
@@ -524,7 +530,8 @@ fn run_rtmp_source() {
         source_id,
         composition.supervisor.clone(),
         composition.lease_manager.clone(),
-        composition.resources.clone(),
+        (*composition.resources).clone(),
+        owner,
     );
     composition
         .manager
@@ -601,6 +608,10 @@ fn run_rtmp_source() {
         ))
     };
     wait_for_hls(&hls_dir).unwrap_or_else(|e| fail(format!("recovered RTMP source A/V: {e}")));
+    // The recreated listener earns its budget reset only after the publisher
+    // reconnected and produced A/V (real SignalVerified evidence; spawn success
+    // alone is intentionally not enough).
+    monitor.report_signal_verified();
     let supervisor_state = format!(
         "{:?}",
         composition
@@ -821,6 +832,12 @@ pub fn run(world: &crate::bootstrap::BootstrapContext) {
         ));
     }
     let handle = running.pipeline.expect("Running must expose pipeline");
+    let owner = running
+        .leases
+        .iter()
+        .find(|lease| lease.device_id == target_id)
+        .map(|lease| lease.owner.clone())
+        .unwrap_or_else(|| fail("running session has no device lease owner"));
     let old_pid = composition
         .process_inspector
         .running_child_pid(&handle)
@@ -831,6 +848,7 @@ pub fn run(world: &crate::bootstrap::BootstrapContext) {
         target_id,
         world.supervisor.clone(),
         world.lease_manager.clone(),
+        owner,
     );
     composition
         .manager
@@ -901,14 +919,17 @@ pub fn run(world: &crate::bootstrap::BootstrapContext) {
     if new_pid == old_pid {
         fail(format!("recovery reused terminated child PID {old_pid}"));
     }
-    if world.supervisor.lock().unwrap().status(&target_id) != Some(ProcessState::Recovered) {
-        fail("Supervisor did not settle Recovered after canonical recovery");
-    }
     if !composition.backend.observe(&handle).is_empty() {
         fail("recovered FFmpeg child is not alive/clean");
     }
+    // Spawn success alone is not signal evidence: recovery leaves the
+    // Supervisor in Running with the consumed budget. Only an output path that
+    // actually produced media earns SignalVerified (budget reset → Recovered).
+    let mut signal_verified = false;
     if let Some(dir) = output_dir.as_deref() {
         wait_for_hls(dir).unwrap_or_else(|e| fail(format!("recovered HLS output: {e}")));
+        monitor.report_signal_verified();
+        signal_verified = true;
         println!(
             "RF-FF-02 output PASS after_recovery dir={} playlist=index.m3u8 codecs=h264,aac",
             dir.display()
@@ -920,17 +941,28 @@ pub fn run(world: &crate::bootstrap::BootstrapContext) {
     {
         wait_for_rtmp_receiver(receiver)
             .unwrap_or_else(|e| fail(format!("recovered RTMP output: {e}")));
+        monitor.report_signal_verified();
+        signal_verified = true;
         println!(
             "RF-FF-03 receiver PASS after_recovery url={} codecs=h264,aac",
             rtmp_url.as_deref().expect("RTMP URL validated")
         );
     }
+    let recovered_state = world.supervisor.lock().unwrap().status(&target_id);
+    if signal_verified {
+        if recovered_state != Some(ProcessState::Recovered) {
+            fail("Supervisor did not settle Recovered after real signal evidence");
+        }
+    } else if recovered_state != Some(ProcessState::Running) {
+        fail("input-only recovery must stay Running (no signal evidence to reset the budget)");
+    }
+    let supervisor_state = format!("{recovered_state:?}");
     if output_mode {
-        println!("RF-FF-02 recovery PASS old_pid={old_pid} new_pid={new_pid} canonical_failure=true supervisor=Recovered output=hls");
+        println!("RF-FF-02 recovery PASS old_pid={old_pid} new_pid={new_pid} canonical_failure=true supervisor={supervisor_state} output=hls");
     } else if rtmp_mode {
-        println!("RF-FF-03 recovery PASS old_pid={old_pid} new_pid={new_pid} canonical_failure=true supervisor=Recovered output=rtmp");
+        println!("RF-FF-03 recovery PASS old_pid={old_pid} new_pid={new_pid} canonical_failure=true supervisor={supervisor_state} output=rtmp");
     } else {
-        println!("RF-FF-01F recovery PASS old_pid={old_pid} new_pid={new_pid} canonical_failure=true supervisor=Recovered");
+        println!("RF-FF-01F recovery PASS old_pid={old_pid} new_pid={new_pid} canonical_failure=true supervisor={supervisor_state}");
     }
     composition
         .manager

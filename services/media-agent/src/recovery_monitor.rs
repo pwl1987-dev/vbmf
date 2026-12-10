@@ -6,7 +6,7 @@
 //! the owner of monitor cancellation: stop signal -> monitor join -> backend stop.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use uuid::Uuid;
@@ -23,38 +23,8 @@ use crate::pipeline_events::{
 use crate::resource::SharedResourceRegistry;
 use crate::session::SessionStopHook;
 use crate::source::{LeaseKey, NetworkSourceId, ResourceOwner};
+use crate::stop_signal::StopSignal;
 use crate::supervisor::{fault_trigger_from_events, Supervisor, SupervisorAction};
-
-struct StopSignal {
-    stopped: Mutex<bool>,
-    wake: Condvar,
-}
-
-impl StopSignal {
-    fn new() -> Self {
-        Self {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        }
-    }
-
-    fn request(&self) {
-        *self.stopped.lock().unwrap() = true;
-        self.wake.notify_all();
-    }
-
-    fn wait_or_stopped(&self, duration: Duration) -> bool {
-        let guard = self.stopped.lock().unwrap();
-        if *guard {
-            return true;
-        }
-        let (guard, _) = self
-            .wake
-            .wait_timeout_while(guard, duration, |stopped| !*stopped)
-            .unwrap();
-        *guard
-    }
-}
 
 /// A cancellable, joinable monitor owned by one running Session.
 pub struct RecoveryMonitorHandle {
@@ -68,6 +38,13 @@ pub struct RecoveryMonitorHandle {
     /// operator stop, never before.
     supervisor: Arc<Mutex<Supervisor>>,
     watched: Uuid,
+    /// Lease identity + owning session for owner-aware revalidation. Existence
+    /// alone is insufficient: after the lease is swept and another owner
+    /// acquires the same device/source, this generation must not recover its
+    /// old handle, clear the new owner's budget, or reset its signal history.
+    lease_key: LeaseKey,
+    owner: String,
+    leases: Arc<InMemoryLeaseManager>,
     /// TG-4 (INV-1): signal history input — set when a completed publisher
     /// connection reached SignalVerified; consumed by the exit attribution.
     signal_verified: Arc<AtomicBool>,
@@ -85,7 +62,11 @@ impl RecoveryMonitorHandle {
         }
         // D8: the Session stop/close that tears this monitor down clears the
         // budget so an explicit operator stop + new Session may try again.
-        self.supervisor.lock().unwrap().register(self.watched);
+        // Owner-gated: if the lease was swept and another owner took over, this
+        // stale generation must not erase the new owner's supervision state.
+        if self.leases.is_key_valid_for(&self.lease_key, &self.owner) {
+            self.supervisor.lock().unwrap().register(self.watched);
+        }
         self.signal_verified.store(false, Ordering::SeqCst);
     }
 
@@ -102,6 +83,16 @@ impl RecoveryMonitorHandle {
     /// SignalVerified. This is the ONLY budget reset during a Session's
     /// life — listener (re)creation alone never resets it.
     pub fn report_signal_verified(&self) {
+        // A stale monitor (lease lost to a new owner) must not reset the new
+        // owner's budget; its signal evidence belongs to a dead generation.
+        if !self.leases.is_key_valid_for(&self.lease_key, &self.owner) {
+            tracing::warn!(
+                watched = %self.watched,
+                owner = %self.owner,
+                "signal-verified ignored: lease no longer held by this owner"
+            );
+            return;
+        }
         self.signal_verified.store(true, Ordering::SeqCst);
         let mut supervisor = self.supervisor.lock().unwrap();
         if supervisor.attempts(&self.watched).is_some_and(|a| a > 0) {
@@ -130,6 +121,7 @@ pub fn spawn(
     device_id: Uuid,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
+    owner: String,
 ) -> Arc<RecoveryMonitorHandle> {
     spawn_with_key(
         backend,
@@ -137,6 +129,7 @@ pub fn spawn(
         LeaseKey::Device(device_id),
         supervisor,
         leases,
+        owner,
         Duration::from_millis(50),
         None,
     )
@@ -154,7 +147,8 @@ pub fn spawn_network(
     source_id: NetworkSourceId,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
-    resources: Arc<SharedResourceRegistry>,
+    resources: SharedResourceRegistry,
+    owner: String,
 ) -> Arc<RecoveryMonitorHandle> {
     spawn_with_key(
         backend,
@@ -162,6 +156,7 @@ pub fn spawn_network(
         LeaseKey::Network(source_id),
         supervisor,
         leases,
+        owner,
         Duration::from_millis(50),
         Some(resources),
     )
@@ -174,6 +169,7 @@ fn spawn_with_interval(
     device_id: Uuid,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
+    owner: String,
     interval: Duration,
 ) -> Arc<RecoveryMonitorHandle> {
     spawn_with_key(
@@ -182,19 +178,22 @@ fn spawn_with_interval(
         LeaseKey::Device(device_id),
         supervisor,
         leases,
+        owner,
         interval,
         None,
     )
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_network_with_interval(
     backend: Arc<dyn MediaBackend>,
     handle: PipelineHandle,
     source_id: NetworkSourceId,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
-    resources: Arc<SharedResourceRegistry>,
+    resources: SharedResourceRegistry,
+    owner: String,
     interval: Duration,
 ) -> Arc<RecoveryMonitorHandle> {
     spawn_with_key(
@@ -203,6 +202,7 @@ fn spawn_network_with_interval(
         LeaseKey::Network(source_id),
         supervisor,
         leases,
+        owner,
         interval,
         Some(resources),
     )
@@ -215,8 +215,9 @@ fn spawn_with_key(
     lease_key: LeaseKey,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
+    owner: String,
     interval: Duration,
-    resources: Option<Arc<SharedResourceRegistry>>,
+    resources: Option<SharedResourceRegistry>,
 ) -> Arc<RecoveryMonitorHandle> {
     let stop = Arc::new(StopSignal::new());
     let recoveries = Arc::new(AtomicU64::new(0));
@@ -233,6 +234,9 @@ fn spawn_with_key(
         exited: exited.clone(),
         supervisor: supervisor.clone(),
         watched,
+        lease_key,
+        owner: owner.clone(),
+        leases: leases.clone(),
         signal_verified: signal_verified.clone(),
     });
     let join = thread::Builder::new()
@@ -249,10 +253,12 @@ fn spawn_with_key(
                 recoveries,
                 exited,
                 signal_verified,
+                owner,
                 interval,
             ),
             None => run(
-                backend, handle, lease_key, supervisor, leases, stop, recoveries, exited, interval,
+                backend, handle, lease_key, supervisor, leases, owner, stop, recoveries, exited,
+                interval,
             ),
         })
         .expect("recovery monitor thread must start");
@@ -266,6 +272,7 @@ fn run(
     lease_key: LeaseKey,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
+    owner: String,
     stop: Arc<StopSignal>,
     recoveries: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
@@ -286,6 +293,22 @@ fn run(
         }) else {
             continue;
         };
+
+        // Ownership gate BEFORE any supervisor mutation: once another owner
+        // holds the lease, this generation must not increment/clear/escalate
+        // the shared entry (it belongs to the new session's monitor now).
+        if leases
+            .owner_of(&lease_key)
+            .as_deref()
+            .is_some_and(|current| current != owner)
+        {
+            tracing::error!(
+                device = %device_id,
+                owner = %owner,
+                "recovery monitor exited: lease ownership moved to another owner"
+            );
+            break;
+        }
 
         let Some(observation) = canonical_failure_observation(&event) else {
             continue;
@@ -308,9 +331,25 @@ fn run(
             .report_failure(&device_id, None, None);
         match action {
             Ok(SupervisorAction::Restart) => {
-                if !leases.is_key_valid(&lease_key) {
+                if !leases.is_key_valid_for(&lease_key, &owner) {
+                    if leases
+                        .owner_of(&lease_key)
+                        .as_deref()
+                        .is_some_and(|current| current != owner)
+                    {
+                        // New owner took over this device/source. Do not touch
+                        // the shared supervisor entry (it now belongs to the
+                        // new generation) and do not recover a stale handle.
+                        tracing::error!(
+                            device = %device_id,
+                            owner = %owner,
+                            "recovery monitor stopped: lease now held by another owner"
+                        );
+                        break;
+                    }
                     tracing::error!(
                         device = %device_id,
+                        owner = %owner,
                         "recovery monitor stopped: lease invalid; manual intervention required"
                     );
                     let _ = supervisor.lock().unwrap().escalate(&device_id);
@@ -331,12 +370,19 @@ fn run(
                 match backend.recover(&handle) {
                     Ok(()) => {
                         recoveries.fetch_add(1, Ordering::SeqCst);
-                        let _ = supervisor.lock().unwrap().report_recovered(&device_id);
+                        // 2026-12-10 复核（预算洗白）：recover 成功只代表进程/管线
+                        // 重建完成，不代表采到信号。绝不在 spawn 成功时清预算，
+                        // 否则 child 起来即崩的 flap 管线会 1s 无限重启。预算只由
+                        // SignalVerified 或 operator stop/close 清零。
+                        let _ = supervisor
+                            .lock()
+                            .unwrap()
+                            .report_restart_completed(&device_id);
                     }
                     Err(error) => {
                         tracing::error!(
                             device = %device_id,
-                            handle = %handle.0,
+                            handle = handle.0,
                             %error,
                             "recovery monitor recover failed; escalating"
                         );
@@ -399,11 +445,12 @@ fn run_network(
     lease_key: LeaseKey,
     supervisor: Arc<Mutex<Supervisor>>,
     leases: Arc<InMemoryLeaseManager>,
-    resources: Arc<SharedResourceRegistry>,
+    resources: SharedResourceRegistry,
     stop: Arc<StopSignal>,
     recoveries: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     signal_verified: Arc<AtomicBool>,
+    owner: String,
     interval: Duration,
 ) {
     let LeaseKey::Network(source_id) = lease_key else {
@@ -422,6 +469,21 @@ fn run_network(
             // No exit event: the child is alive and listening (D7 Waiting).
             continue;
         };
+
+        // Same generation guard as the device path: a new owner means this
+        // monitor has no authority over the shared supervisor entry anymore.
+        if leases
+            .owner_of(&lease_key)
+            .as_deref()
+            .is_some_and(|current| current != owner)
+        {
+            tracing::error!(
+                device = %device,
+                owner = %owner,
+                "network recovery monitor exited: lease ownership moved to another owner"
+            );
+            break;
+        }
 
         // Fail-closed parse: anything not positively the frozen vocabulary
         // (including a reader failure) is UnknownExit → manual.
@@ -443,9 +505,22 @@ fn run_network(
             .report_network_exit(&device, final_class);
         match action {
             Ok(SupervisorAction::Restart) => {
-                if !leases.is_key_valid(&lease_key) {
+                if !leases.is_key_valid_for(&lease_key, &owner) {
+                    if leases
+                        .owner_of(&lease_key)
+                        .as_deref()
+                        .is_some_and(|current| current != owner)
+                    {
+                        tracing::error!(
+                            device = %device,
+                            owner = %owner,
+                            "network recovery stopped: lease now held by another owner"
+                        );
+                        break;
+                    }
                     tracing::error!(
                         device = %device,
+                        owner = %owner,
                         "network recovery stopped: lease invalid; manual intervention required"
                     );
                     let _ = supervisor.lock().unwrap().escalate(&device);
@@ -589,15 +664,25 @@ mod tests {
             device,
             supervisor.clone(),
             leases,
+            "session".into(),
             Duration::from_millis(2),
         );
         backend.fail(handle);
         wait_until(|| monitor.recovery_count() == 1);
         assert_eq!(monitor.recovery_count(), 1);
+        // Spawn success is NOT signal evidence: recovery lands in Running and
+        // keeps the consumed budget until SignalVerified is reported.
+        assert_eq!(
+            supervisor.lock().unwrap().status(&device),
+            Some(ProcessState::Running)
+        );
+        assert_eq!(supervisor.lock().unwrap().attempts(&device), Some(1));
+        monitor.report_signal_verified();
         assert_eq!(
             supervisor.lock().unwrap().status(&device),
             Some(ProcessState::Recovered)
         );
+        assert_eq!(supervisor.lock().unwrap().attempts(&device), Some(0));
         assert!(log.drain().iter().any(|event| matches!(event, RuntimeEvent::PipelineFault { pipeline, .. } if *pipeline == device)));
         monitor.stop_and_join();
         assert!(monitor.is_exited());
@@ -616,6 +701,7 @@ mod tests {
             device,
             supervisor.clone(),
             leases,
+            "session".into(),
             Duration::from_millis(2),
         );
         backend.fail(PipelineHandle(8));
@@ -626,6 +712,60 @@ mod tests {
         );
         assert_eq!(backend.recoveries.load(Ordering::SeqCst), 0);
         monitor.stop_and_join();
+    }
+
+    #[test]
+    fn stale_owner_never_mutates_new_owners_supervisor_state() {
+        // A's monitor outlives A's lease: B acquires the device and resets the
+        // supervisor entry. A's failure evidence must not increment/escalate B's
+        // budget, and A's late SignalVerified must not reset it either.
+        let device = Uuid::new_v4();
+        let backend = Arc::new(TestBackend::new());
+        let leases = Arc::new(InMemoryLeaseManager::new());
+        let lease_a = leases
+            .acquire(&device, "session-a", Duration::from_secs(30))
+            .unwrap();
+        let (supervisor, _log) = supervisor(device);
+        let monitor = spawn_with_interval(
+            backend.clone(),
+            PipelineHandle(10),
+            device,
+            supervisor.clone(),
+            leases.clone(),
+            "session-a".into(),
+            Duration::from_millis(2),
+        );
+        leases.release(&lease_a).unwrap();
+        leases
+            .acquire(&device, "session-b", Duration::from_secs(30))
+            .unwrap();
+        // Simulate SessionManager::create for B: a fresh supervision generation.
+        supervisor.lock().unwrap().register(device);
+
+        backend.fail(PipelineHandle(10));
+        wait_until(|| monitor.is_exited());
+        assert_eq!(
+            supervisor.lock().unwrap().status(&device),
+            Some(ProcessState::Running),
+            "stale monitor must not escalate the new owner"
+        );
+        assert_eq!(
+            supervisor.lock().unwrap().attempts(&device),
+            Some(0),
+            "stale monitor must not consume the new owner's budget"
+        );
+        monitor.report_signal_verified();
+        assert_eq!(
+            supervisor.lock().unwrap().attempts(&device),
+            Some(0),
+            "stale signal evidence must not reset the new owner's budget"
+        );
+        monitor.stop_and_join();
+        assert_eq!(
+            supervisor.lock().unwrap().attempts(&device),
+            Some(0),
+            "stale stop must not clear the new owner's state"
+        );
     }
 
     #[test]
@@ -640,6 +780,7 @@ mod tests {
             device,
             supervisor,
             leases,
+            "session".into(),
             Duration::from_secs(60),
         );
         monitor.stop_and_join();
@@ -666,7 +807,7 @@ mod tests {
         Arc<TestBackend>,
         Arc<InMemoryLeaseManager>,
         Arc<Mutex<Supervisor>>,
-        Arc<crate::resource::SharedResourceRegistry>,
+        crate::resource::SharedResourceRegistry,
         NetworkSourceId,
     ) {
         let source_id = NetworkSourceId(Uuid::new_v4());
@@ -682,15 +823,12 @@ mod tests {
         let (supervisor, _log) = supervisor(source_id.0);
         let mut registry = crate::resource::ResourceRegistry::new();
         registry.register_network_source(source_id);
-        let resources = Arc::new(crate::resource::SharedResourceRegistry::new(registry));
+        let resources = crate::resource::SharedResourceRegistry::new(registry);
         (backend, leases, supervisor, resources, source_id)
     }
 
     /// Mark the fixture's network claim as held by a live Session.
-    fn hold_claim(
-        resources: &Arc<crate::resource::SharedResourceRegistry>,
-        source_id: NetworkSourceId,
-    ) {
+    fn hold_claim(resources: &crate::resource::SharedResourceRegistry, source_id: NetworkSourceId) {
         resources.with_inner_mut(|registry| {
             for resource in registry.resources.iter_mut() {
                 if resource.owner == ResourceOwner::Network(source_id) {
@@ -713,9 +851,8 @@ mod tests {
             source_id,
             supervisor.clone(),
             Arc::new(InMemoryLeaseManager::new()),
-            Arc::new(crate::resource::SharedResourceRegistry::new(
-                crate::resource::ResourceRegistry::new(),
-            )),
+            crate::resource::SharedResourceRegistry::new(crate::resource::ResourceRegistry::new()),
+            "session".into(),
             Duration::from_millis(2),
         );
         thread::sleep(Duration::from_millis(50));
@@ -741,6 +878,7 @@ mod tests {
             supervisor.clone(),
             leases.clone(),
             resources,
+            "session".into(),
             Duration::from_millis(2),
         );
         backend.fail_classified(PipelineHandle(22), NetworkExitClass::BindFailure);
@@ -768,6 +906,7 @@ mod tests {
             supervisor.clone(),
             leases.clone(),
             resources,
+            "session".into(),
             Duration::from_millis(2),
         );
         backend.fail_classified(PipelineHandle(23), NetworkExitClass::UnknownExit);
@@ -795,6 +934,7 @@ mod tests {
             supervisor.clone(),
             leases.clone(),
             resources,
+            "session".into(),
             Duration::from_millis(2),
         );
         monitor.report_signal_verified();
@@ -834,6 +974,7 @@ mod tests {
             supervisor.clone(),
             leases,
             resources,
+            "session".into(),
             Duration::from_millis(2),
         );
         monitor.report_signal_verified();
@@ -863,6 +1004,7 @@ mod tests {
             supervisor.clone(),
             leases,
             resources,
+            "session".into(),
             Duration::from_millis(2),
         );
         monitor.report_signal_verified();
@@ -902,7 +1044,7 @@ mod tests {
         let supervisor = Arc::new(Mutex::new(value));
         let mut registry = crate::resource::ResourceRegistry::new();
         registry.register_network_source(source_id);
-        let resources = Arc::new(crate::resource::SharedResourceRegistry::new(registry));
+        let resources = crate::resource::SharedResourceRegistry::new(registry);
         hold_claim(&resources, source_id);
 
         let monitor = spawn_network_with_interval(
@@ -912,6 +1054,7 @@ mod tests {
             supervisor.clone(),
             leases,
             resources,
+            "session".into(),
             Duration::from_millis(1),
         );
         monitor.report_signal_verified();

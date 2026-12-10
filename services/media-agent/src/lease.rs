@@ -186,6 +186,50 @@ impl InMemoryLeaseManager {
                 .is_some_and(|lease| !runtime_is_expired(lease)),
         }
     }
+
+    /// Re-validate a lease **and its owner** before recovery.
+    ///
+    /// Existence-only revalidation is not enough: after owner A's lease expired
+    /// and was swept, owner B can acquire the same device/source. A stale
+    /// watcher must not treat B's lease as its own and recover its old handle
+    /// (double-capture / wrong-owner recovery). This is the only accepted
+    /// pre-recovery check.
+    pub fn is_key_valid_for(&self, key: &LeaseKey, owner: &str) -> bool {
+        match key {
+            LeaseKey::Device(device_id) => self
+                .leases
+                .lock()
+                .unwrap()
+                .get(device_id)
+                .is_some_and(|lease| lease.owner == owner && !is_expired(lease)),
+            LeaseKey::Network(_) => self
+                .runtime_leases
+                .lock()
+                .unwrap()
+                .get(key)
+                .is_some_and(|lease| lease.owner == owner && !runtime_is_expired(lease)),
+        }
+    }
+
+    /// Current owner of either lease kind (absent ⇒ None). Read-only observer
+    /// for supervision shutdown: a stopped watcher may only clear the shared
+    /// supervisor entry if the lease is still its own.
+    pub fn owner_of(&self, key: &LeaseKey) -> Option<String> {
+        match key {
+            LeaseKey::Device(device_id) => self
+                .leases
+                .lock()
+                .unwrap()
+                .get(device_id)
+                .map(|lease| lease.owner.clone()),
+            LeaseKey::Network(_) => self
+                .runtime_leases
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|lease| lease.owner.clone()),
+        }
+    }
 }
 
 impl Default for InMemoryLeaseManager {
@@ -282,7 +326,12 @@ impl LeaseManager for InMemoryLeaseManager {
         match guard.get_mut(key) {
             None => Err(LeaseError::NotFoundKey(*key)),
             Some(lease) if lease.owner != owner => Err(LeaseError::AlreadyLeasedKey(*key)),
-            Some(lease) if runtime_is_expired(lease) => Err(LeaseError::Expired),
+            // 2026-12-10 复核（Device/Network 续租语义相反）：设备租约的 renew
+            // 不做过期拒绝，网络租约却返回 Expired。`acquire*` 对「表中存在但已
+            // 过期」的租约同样拒绝（contains_key），所以过期未清扫期间不存在第二
+            // 持有者，同 owner 续租是安全复活；反之拒绝会让 tick 停顿 > TTL 的活跃
+            // 会话在同一 tick 的 health() 清扫中丢租约（随后他人 acquire → 双采）。
+            // 过期权威 = health() 清扫，续租只校验存在 + owner（与 Device 对齐）。
             Some(lease) => {
                 lease.acquired_at = Utc::now();
                 lease.ttl = ttl;
@@ -408,6 +457,59 @@ mod tests {
         lm.release(&l).unwrap();
         assert!(!lm.is_valid(&id));
         assert!(matches!(lm.release(&l), Err(LeaseError::NotFound(_))));
+    }
+
+    #[test]
+    fn is_key_valid_for_rejects_wrong_owner_and_expired() {
+        let lm = InMemoryLeaseManager::new();
+        let device = Uuid::new_v4();
+        lm.acquire(&device, "session-a", std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(lm.is_key_valid_for(&LeaseKey::Device(device), "session-a"));
+        assert!(!lm.is_key_valid_for(&LeaseKey::Device(device), "session-b"));
+        assert_eq!(
+            lm.owner_of(&LeaseKey::Device(device)).as_deref(),
+            Some("session-a")
+        );
+
+        let source = crate::source::NetworkSourceId(Uuid::new_v4());
+        lm.acquire_key(
+            &LeaseKey::Network(source),
+            "session-a",
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(lm.is_key_valid_for(&LeaseKey::Network(source), "session-a"));
+        assert!(!lm.is_key_valid_for(&LeaseKey::Network(source), "session-b"));
+
+        let expired = Uuid::new_v4();
+        lm.acquire(&expired, "session-a", std::time::Duration::ZERO)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(!lm.is_key_valid_for(&LeaseKey::Device(expired), "session-a"));
+    }
+
+    #[test]
+    fn expired_but_unswept_network_lease_can_be_renewed_by_owner_only() {
+        // Tick stall > TTL must not make a live session lose its lease simply
+        // because renew_key rejected an expired-but-still-present entry. The
+        // sweep (health) is the single expiry authority; acquire still rejects
+        // while the entry is present, so only the owner can revive it.
+        let lm = InMemoryLeaseManager::new();
+        let key = LeaseKey::Network(crate::source::NetworkSourceId(Uuid::new_v4()));
+        lm.acquire_key(&key, "session-a", std::time::Duration::ZERO)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(!lm.is_key_valid(&key));
+        let renewed = lm
+            .renew_key(&key, "session-a", std::time::Duration::from_secs(30))
+            .unwrap();
+        assert!(lm.is_key_valid_for(&key, "session-a"));
+        assert!(matches!(
+            lm.renew_key(&key, "session-b", std::time::Duration::from_secs(30)),
+            Err(LeaseError::AlreadyLeasedKey(k)) if k == key
+        ));
+        lm.release_key(&renewed).unwrap();
     }
 
     #[test]
