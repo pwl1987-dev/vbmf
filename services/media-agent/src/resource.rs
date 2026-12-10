@@ -573,6 +573,19 @@ impl SharedResourceRegistry {
     /// Expire: 只扫描**各 claim 自己**的 TTL；返回 expired claim + holder，供 Session
     /// 编排层做租约/Session 收敛。Registry 是唯一 Resource state mutation owner。
     pub(crate) fn expire_due(&self, now_ms: u64) -> Vec<ExpiredReservation> {
+        self.expire_due_excluding(now_ms, &std::collections::HashSet::new())
+    }
+
+    /// W2-LIFECYCLE-01: same expiry scan, but never touches holders that the
+    /// session layer currently owns through an active phase (Starting/
+    /// Running/Stopping). Those reservations must survive a slow/hung start;
+    /// releasing their device/output claims early would allow a second session
+    /// to acquire them while the first backend call is still in flight.
+    pub(crate) fn expire_due_excluding(
+        &self,
+        now_ms: u64,
+        excluded_holders: &std::collections::HashSet<Uuid>,
+    ) -> Vec<ExpiredReservation> {
         let mut g = self.0.lock().unwrap();
         let mut expired = Vec::new();
         for res in g.resources.iter_mut() {
@@ -582,6 +595,9 @@ impl SharedResourceRegistry {
             let Some(holder) = res.reservation.as_ref().map(|r| r.holder) else {
                 continue;
             };
+            if excluded_holders.contains(&holder) {
+                continue;
+            }
             if res.expire_reservation().is_ok() {
                 expired.push(ExpiredReservation {
                     resource_id: res.id,

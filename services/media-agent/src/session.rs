@@ -18,9 +18,10 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::contracts::backend::MediaBackend;
@@ -123,6 +124,7 @@ impl SessionPhase {
                 | (Leased, Stopping)
                 | (Leased, Terminated)
                 | (Starting, Running)
+                | (Starting, Stopping)
                 | (Starting, StartFailed)
                 | (Running, Stopping)
                 | (Running, Degraded)
@@ -220,6 +222,19 @@ pub enum SessionError {
     Pipeline(#[from] crate::pipeline::PipelineError),
     #[error("backend unavailable: {0}")]
     BackendUnavailable(String),
+    /// W2-LIFECYCLE-01: stop was requested while backend.start is in flight.
+    /// The cancellation intent is recorded and bounded-waited, but the media
+    /// process is not confirmed stopped yet — resources remain held.
+    #[error("stop pending: start cancellation recorded but backend stop is not confirmed")]
+    StopPending,
+    /// W2-LIFECYCLE-01: start exceeded the bounded wait. Cancellation was
+    /// recorded; a late backend.start result is fenced and cleaned by tick/stop.
+    #[error("start timed out after {0}; cancellation requested; resources remain held")]
+    StartTimedOut(String),
+    /// W2-LIFECYCLE-01: cancellation won the race; the late start was rolled
+    /// back after confirmed child/pipeline teardown.
+    #[error("start canceled before Running")]
+    StartCancelled,
 }
 
 /// 会话运行参数 (接线 Config 既有旋钮)。
@@ -230,6 +245,12 @@ pub struct SessionTuning {
     /// 每个 Resource claim 的 Reservation TTL（ms）。保留既有配置字段名，
     /// RH-RES-01A 起语义由 Resource Registry per-claim TTL 持有，不再用 Session 创建时间近似。
     pub reservation_window_ms: u64,
+    /// W2-LIFECYCLE-01: bounded wait for backend.start. A hung backend start
+    /// must not block the command surface forever; cancellation is recorded and
+    /// a late completion is fenced/cleaned by tick or stop.
+    pub start_timeout: Duration,
+    /// W2-LIFECYCLE-01: bounded wait for `stop()` while a start is in flight.
+    pub start_cancel_wait: Duration,
 }
 
 impl Default for SessionTuning {
@@ -238,6 +259,8 @@ impl Default for SessionTuning {
             default_lease_ttl: Duration::from_secs(60),
             lease_renew_window: Duration::from_secs(15),
             reservation_window_ms: 30_000,
+            start_timeout: Duration::from_secs(30),
+            start_cancel_wait: Duration::from_secs(5),
         }
     }
 }
@@ -264,6 +287,26 @@ struct SessionInner {
     /// stop/close/terminal-failure release accounting idempotent per session
     /// (the reducer decrements active_sessions on every `released` event).
     released_emitted: bool,
+    /// W2-LIFECYCLE-01: start attempt generation. A late backend.start result
+    /// may only clean up the attempt it belongs to.
+    start_generation: u64,
+    /// True while backend.start is in flight. `stop()` cannot tear down while
+    /// this is true (the backend call may still produce a live process).
+    start_in_flight: bool,
+    /// Operator cancellation intent. Checked before every publish; a late
+    /// start success must never reactivate a canceled session.
+    start_cancel_requested: bool,
+}
+
+/// W2-LIFECYCLE-01: a start whose bounded wait expired. The backend.start
+/// worker still owns the result channel; tick or stop drains it, then runs the
+/// normal fail-closed rollback (never releases resources before teardown).
+#[derive(Debug)]
+struct PendingStart {
+    generation: u64,
+    journal: Vec<CompletedStep>,
+    receiver: Receiver<Result<(), crate::pipeline::PipelineError>>,
+    abandoned: bool,
 }
 
 /// Canonical output-target key: kind + normalized target. Trailing slashes on
@@ -276,6 +319,15 @@ fn output_claim_key(out: &crate::pipeline::OutputPlan) -> String {
         target
     };
     format!("{}:{target}", out.kind.as_str())
+}
+
+/// W2-LIFECYCLE-01: disposition of a start rollback. A canceled start must end
+/// Released (operator intent) and must not emit SessionFailed; a failed start
+/// keeps the existing StartFailed diagnostic terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartRollback {
+    Failed,
+    Canceled,
 }
 
 /// D1 (RH-LC-01): start() CompletedStep 日志 — 每完成一步即追加;
@@ -369,6 +421,9 @@ pub struct SessionManager {
     /// other and cross-contaminate segment evidence; claim at start, release
     /// only after confirmed stop/rollback.
     output_owners: Mutex<HashMap<String, SessionId>>,
+    /// W2-LIFECYCLE-01: timed-out starts awaiting their late backend result.
+    /// Kept out of SessionInner so the semantic session copy stays clean.
+    pending_starts: Mutex<HashMap<SessionId, PendingStart>>,
 }
 
 impl SessionManager {
@@ -406,6 +461,7 @@ impl SessionManager {
             observation_revision: std::sync::atomic::AtomicU64::new(1),
             observation_lineage: uuid::Uuid::new_v4(),
             output_owners: Mutex::new(HashMap::new()),
+            pending_starts: Mutex::new(HashMap::new()),
         }
     }
 
@@ -563,6 +619,9 @@ impl SessionManager {
                 pending_stop_inputs: Vec::new(),
                 output_claims: Vec::new(),
                 released_emitted: false,
+                start_generation: 0,
+                start_in_flight: false,
+                start_cancel_requested: false,
             },
         );
 
@@ -845,7 +904,14 @@ impl SessionManager {
     /// stop 全部句柄(逆序) → release allocation → release lease → release reservation)。
     pub fn start(&self, id: &SessionId) -> Result<(), SessionError> {
         let backend = Arc::clone(&self.backend);
-        let (intent, holder, mode, from_phase) = {
+
+        // Reservation ownership is protected without an eager renew: tick()
+        // excludes active-phase holders from expiry, and allocate_for fails
+        // closed if a concurrent expiry won before Starting. Renewing here
+        // would hide that failure behind an early error and skip the
+        // zero-orphan rollback path.
+
+        let (intent, holder, mode, from_phase, generation) = {
             let mut guard = self.sessions.lock().unwrap();
             let inner = guard.get_mut(id).ok_or(SessionError::UnknownSession(*id))?;
             let from = inner.session.phase;
@@ -854,17 +920,26 @@ impl SessionManager {
                     "start 需要相位 Leased/Binding, 实际 {from:?} (double-start 防护)"
                 )));
             }
-            if inner.session.pipeline.is_some() {
+            if inner.session.pipeline.is_some() || inner.start_in_flight {
                 return Err(SessionError::InvalidTransition(
-                    "pipeline 已存在 (double-start 防护)".into(),
+                    "pipeline/start 已存在 (double-start 防护)".into(),
                 ));
             }
             // 2026-12-10 复核（并发 double-start）：检查与 Starting 迁移必须同锁
             // 完成。原实现先放锁再 set_phase，而 set_phase(from==to) 对第二个
             // start 静默成功 → 双 materialize/allocate，第二个 rollback 会释放
             // 第一个的租约/资源，留下孤儿管线。
+            inner.start_generation = inner.start_generation.wrapping_add(1);
+            inner.start_in_flight = true;
+            inner.start_cancel_requested = false;
             inner.session.phase = SessionPhase::Starting;
-            (inner.session.graphs.clone(), inner.holder, self.mode, from)
+            (
+                inner.session.graphs.clone(),
+                inner.holder,
+                self.mode,
+                from,
+                inner.start_generation,
+            )
         };
         self.emit(RuntimeEvent::SessionStateChanged {
             session_id: id.0,
@@ -1026,41 +1101,156 @@ impl SessionManager {
             return Err(e.into());
         }
 
-        // 步 4 (Alpha-1): Backend.start **全部**句柄。失败 → journal 逆序回滚:
-        // 全 stop → release allocation → lease/reservation（零孤儿延续）。
-        for i in &inputs {
-            if let Err(e) = backend.start(&i.handle) {
-                let reason = format!("backend.start: {e}");
-                self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
-                return Err(e.into());
-            }
+        // W2-LIFECYCLE-01: cancellation may have arrived during materialize/
+        // instantiate/allocate. Do not start any process after stop intent.
+        if self.start_cancel_requested(id) {
+            self.rollback_canceled_start(
+                id,
+                &holder,
+                &backend,
+                &journal,
+                "start canceled before backend.start",
+            )?;
+            return Err(SessionError::StartCancelled);
         }
 
-        // 成功: RUNNING。
-        // 2026-12-10 复核（start/stop 竞态）：先把句柄装进会话（仍 Starting），
-        // 再发布 Running——否则 stop 落在「Running 已可见、handles 未安装」窗口
-        // 会拿到空句柄表，已 start 的管线不会被 backend.stop（孤儿 + 双采）。
-        // Starting 已原子占用，stop 在此阶段被白名单拒绝，不会再并发进入。
+        // 步 4 (Alpha-1): Backend.start **全部**句柄, run on a worker so a hung
+        // backend cannot hold the command surface forever. The worker owns no
+        // session state; it only returns the backend result. A timed-out result
+        // is fenced by generation and cleaned by tick/stop.
+        let start_handles: Vec<PipelineHandle> = inputs.iter().map(|i| i.handle).collect();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let start_backend = Arc::clone(&backend);
+        let worker = std::thread::Builder::new()
+            .name("vbmf-session-start".into())
+            .spawn(move || {
+                let mut result = Ok(());
+                for handle in &start_handles {
+                    if let Err(e) = start_backend.start(handle) {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                let _ = tx.send(result);
+            });
+        if let Err(e) = worker {
+            let reason = format!("backend.start worker spawn: {e}");
+            self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
+            return Err(SessionError::BackendUnavailable(reason));
+        }
+
+        let backend_result = match rx.recv_timeout(self.tuning.start_timeout) {
+            Ok(result) => {
+                self.pending_starts.lock().unwrap().remove(id);
+                result
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let timed_out = {
+                    let mut guard = self.sessions.lock().unwrap();
+                    match guard.get_mut(id) {
+                        Some(inner) if inner.session.phase == SessionPhase::Starting => {
+                            inner.start_cancel_requested = true;
+                            inner.session.health.last_error = Some(format!(
+                                "start exceeded bounded wait {:?}; cancellation requested",
+                                self.tuning.start_timeout
+                            ));
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if !timed_out {
+                    // Only this thread publishes Running, so a non-Starting
+                    // phase here means the session was removed concurrently.
+                    let reason = "会话在 start 超时前消失".to_string();
+                    self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
+                    return Err(SessionError::UnknownSession(*id));
+                }
+                self.pending_starts.lock().unwrap().insert(
+                    *id,
+                    PendingStart {
+                        generation,
+                        journal: journal.clone(),
+                        receiver: rx,
+                        abandoned: true,
+                    },
+                );
+                // Immediate drain closes the common race where the backend
+                // result is already queued; otherwise tick/stop completes it.
+                self.drain_abandoned_starts();
+                return Err(SessionError::StartTimedOut(format!(
+                    "{:?}",
+                    self.tuning.start_timeout
+                )));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.pending_starts.lock().unwrap().remove(id);
+                Err(crate::pipeline::PipelineError::StartFailed(
+                    "backend.start worker exited without a result".into(),
+                ))
+            }
+        };
+
+        if let Err(e) = backend_result {
+            let reason = format!("backend.start: {e}");
+            self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
+            return Err(e.into());
+        }
+
+        // Cancellation may have won while backend.start was running.
+        if self.start_cancel_requested(id) {
+            self.rollback_canceled_start(
+                id,
+                &holder,
+                &backend,
+                &journal,
+                "start canceled before Running",
+            )?;
+            return Err(SessionError::StartCancelled);
+        }
+
+        // Install handles while still Starting: stop() can observe them, but
+        // start_in_flight keeps destructive teardown serialized until Running
+        // is published (or the cancellation rollback runs).
         {
             let mut guard = self.sessions.lock().unwrap();
             let Some(inner) = guard.get_mut(id) else {
-                // 会话被并发终态清理：已 start 的句柄必须回收，不可静默孤儿。
+                drop(guard);
                 let reason = "会话在 start 完成前消失".to_string();
                 self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
                 return Err(SessionError::UnknownSession(*id));
             };
+            if inner.start_cancel_requested {
+                drop(guard);
+                self.rollback_canceled_start(
+                    id,
+                    &holder,
+                    &backend,
+                    &journal,
+                    "start canceled before handle install",
+                )?;
+                return Err(SessionError::StartCancelled);
+            }
             inner.session.pipeline = Some(handle);
             inner.session.inputs = inputs;
             inner.session.health.last_ok_at = Some(Self::now_ms() as i64);
         }
+
         // 2026-12-10 (P0-3 生产监督接线): 管线已 start、相位仍 Starting——
-        // `stop()` 在该相位被白名单拒绝，因此这里是唯一不存在并发 stop 的窗口。
         // 组合根注入工厂时在此创建监督体并绑定 stop hook；工厂失败 = start
         // 失败（绝不发布“管线在跑、无人监督”的 Running；沿用同一逆序回滚）。
         let factory = self.supervision_factory.lock().unwrap().clone();
         let supervision = match factory {
             Some(factory) => {
-                let snapshot = self.status(id).ok_or(SessionError::UnknownSession(*id))?;
+                let Some(snapshot) = self.status(id) else {
+                    let reason = "会话在 supervision spawn 前消失".to_string();
+                    return match self
+                        .rollback_start_journal(id, &holder, &backend, &journal, &reason)
+                    {
+                        Ok(()) => Err(SessionError::UnknownSession(*id)),
+                        Err(rollback) => Err(rollback),
+                    };
+                };
                 match factory.spawn(&snapshot, &self.resources) {
                     Ok(hook) => hook,
                     Err(reason) => {
@@ -1068,13 +1258,7 @@ impl SessionManager {
                         return match self
                             .rollback_start_journal(id, &holder, &backend, &journal, &reason)
                         {
-                            Ok(()) => {
-                                if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
-                                    inner.session.pipeline = None;
-                                    inner.session.inputs.clear();
-                                }
-                                Err(SessionError::BackendUnavailable(reason))
-                            }
+                            Ok(()) => Err(SessionError::BackendUnavailable(reason)),
                             Err(rollback) => Err(rollback),
                         };
                     }
@@ -1085,25 +1269,67 @@ impl SessionManager {
         if let Some(hook) = &supervision {
             self.stop_hooks.lock().unwrap().insert(*id, hook.clone());
         }
-        // P0-2: 粗态/相位经白名单守卫迁移 (Starting → Running)。
-        if let Err(e) = self.set_phase(id, SessionPhase::Running) {
+
+        // Atomic cancel-vs-Running decision: stop() sets the flag under the
+        // same sessions lock, so either cancellation wins (rollback) or the
+        // Running publish wins (a later stop follows the normal path).
+        let published = {
+            let mut guard = self.sessions.lock().unwrap();
+            let Some(inner) = guard.get_mut(id) else {
+                drop(guard);
+                if let Some(hook) = &supervision {
+                    let _ = hook.on_session_stopping(id);
+                }
+                self.stop_hooks.lock().unwrap().remove(id);
+                let reason = "会话在 publish Running 前消失".to_string();
+                return match self.rollback_start_journal(id, &holder, &backend, &journal, &reason) {
+                    Ok(()) => Err(SessionError::UnknownSession(*id)),
+                    Err(rollback) => Err(rollback),
+                };
+            };
+            if inner.start_cancel_requested {
+                false
+            } else {
+                let from = inner.session.phase;
+                if from != SessionPhase::Starting || !from.can_transition_to(SessionPhase::Running)
+                {
+                    drop(guard);
+                    if let Some(hook) = &supervision {
+                        let _ = hook.on_session_stopping(id);
+                    }
+                    self.stop_hooks.lock().unwrap().remove(id);
+                    let reason = format!("publish running: 非法相位 {from:?}");
+                    return match self
+                        .rollback_start_journal(id, &holder, &backend, &journal, &reason)
+                    {
+                        Ok(()) => Err(SessionError::InvalidTransition(reason)),
+                        Err(rollback) => Err(rollback),
+                    };
+                }
+                inner.session.phase = SessionPhase::Running;
+                inner.start_in_flight = false;
+                true
+            }
+        };
+        if !published {
             if let Some(hook) = &supervision {
                 let _ = hook.on_session_stopping(id);
             }
             self.stop_hooks.lock().unwrap().remove(id);
-            let reason = format!("publish running: {e}");
-            return match self.rollback_start_journal(id, &holder, &backend, &journal, &reason) {
-                Ok(()) => {
-                    // 失败会话不得投影出活动输入（句柄已由 journal 逆序 stop）。
-                    if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
-                        inner.session.pipeline = None;
-                        inner.session.inputs.clear();
-                    }
-                    Err(e)
-                }
-                Err(rollback) => Err(rollback),
-            };
+            self.rollback_canceled_start(
+                id,
+                &holder,
+                &backend,
+                &journal,
+                "start canceled before publish",
+            )?;
+            return Err(SessionError::StartCancelled);
         }
+        self.emit(RuntimeEvent::SessionStateChanged {
+            session_id: id.0,
+            from: "starting".into(),
+            to: "running".into(),
+        });
         {
             let mut guard = self.sessions.lock().unwrap();
             let Some(inner) = guard.get_mut(id) else {
@@ -1111,10 +1337,96 @@ impl SessionManager {
             };
             Self::transition_state(&mut inner.session.state, SessionState::Running)?;
         }
-        // `set_phase(Starting → Running)` already emitted the single Running
-        // event; a second manual emit here would double-count evidence
-        // (2026-12-10 audit: stop had the same double-released bug).
         Ok(())
+    }
+
+    /// W2-LIFECYCLE-01: finish timed-out starts whose backend result has arrived.
+    /// Runs from tick() and stop(); it never initiates teardown while
+    /// `backend.start` is still in flight (the receiver has no result then).
+    fn drain_abandoned_starts(&self) {
+        let mut ready: Vec<(
+            SessionId,
+            PendingStart,
+            Option<crate::pipeline::PipelineError>,
+        )> = Vec::new();
+        {
+            let mut waits = self.pending_starts.lock().unwrap();
+            let ids: Vec<SessionId> = waits
+                .iter()
+                .filter(|(_, wait)| wait.abandoned)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                let Some(wait) = waits.get(&id) else {
+                    continue;
+                };
+                match wait.receiver.try_recv() {
+                    Ok(result) => {
+                        let wait = waits.remove(&id).expect("entry checked above");
+                        ready.push((id, wait, result.err()));
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        let wait = waits.remove(&id).expect("entry checked above");
+                        ready.push((
+                            id,
+                            wait,
+                            Some(crate::pipeline::PipelineError::StartFailed(
+                                "backend.start worker exited without a result".into(),
+                            )),
+                        ));
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
+        for (id, wait, result) in ready {
+            let state = {
+                let guard = self.sessions.lock().unwrap();
+                guard.get(&id).map(|inner| {
+                    (
+                        inner.session.phase,
+                        inner.start_generation,
+                        inner.start_cancel_requested,
+                        inner.holder,
+                    )
+                })
+            };
+            let Some((phase, generation, canceled, holder)) = state else {
+                continue;
+            };
+            if phase != SessionPhase::Starting || generation != wait.generation || !canceled {
+                tracing::warn!(
+                    session = %id.0,
+                    ?phase,
+                    generation,
+                    wait_generation = wait.generation,
+                    canceled,
+                    "timed-out start result ignored (phase/generation/cancel fence)"
+                );
+                continue;
+            }
+            let reason = match result {
+                Some(e) => format!("timed-out start completed with error: {e}"),
+                None => "start exceeded bounded wait; late success canceled".to_string(),
+            };
+            if let Err(e) =
+                self.rollback_canceled_start(&id, &holder, &self.backend, &wait.journal, &reason)
+            {
+                tracing::error!(
+                    session = %id.0,
+                    error = %e,
+                    "timed-out start teardown not confirmed; resources remain held for stop retry"
+                );
+            }
+        }
+    }
+
+    fn start_cancel_requested(&self, id: &SessionId) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|inner| inner.start_cancel_requested)
     }
 
     /// 停止会话: Backend.stop → release allocation → release lease → release reservation
@@ -1124,6 +1436,55 @@ impl SessionManager {
             let mut guard = self.sessions.lock().unwrap();
             let inner = guard.get_mut(id).ok_or(SessionError::UnknownSession(*id))?;
             let from = inner.session.phase;
+            // W2-LIFECYCLE-01: Starting accepts a stop/cancel intent, but the
+            // backend call may still produce a live process. Record intent,
+            // wait a bounded time for the start to settle, and never release
+            // resources before confirmed teardown.
+            if from == SessionPhase::Starting {
+                let already_requested = inner.start_cancel_requested;
+                inner.start_cancel_requested = true;
+                inner.session.health.last_error = Some(
+                    "stop requested while starting; awaiting confirmed backend.start settlement"
+                        .into(),
+                );
+                drop(guard);
+                if !already_requested {
+                    tracing::warn!(
+                        session = %id.0,
+                        wait = ?self.tuning.start_cancel_wait,
+                        "stop requested during Starting; cancellation recorded (not yet stopped)"
+                    );
+                }
+                let deadline = Instant::now() + self.tuning.start_cancel_wait;
+                loop {
+                    // Complete a timed-out/late start if its result is ready.
+                    self.drain_abandoned_starts();
+                    let phase = self
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .map(|inner| inner.session.phase);
+                    match phase {
+                        Some(SessionPhase::Released)
+                        | Some(SessionPhase::StartFailed)
+                        | Some(SessionPhase::Terminated)
+                        | Some(SessionPhase::ProvisioningFailed)
+                        | Some(SessionPhase::BindingFailed) => return Ok(()),
+                        Some(SessionPhase::Running)
+                        | Some(SessionPhase::Stopping)
+                        | Some(SessionPhase::Degraded) => return self.stop(id),
+                        Some(SessionPhase::Starting) => {
+                            if Instant::now() >= deadline {
+                                return Err(SessionError::StopPending);
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Some(_) => return Err(SessionError::StopPending),
+                        None => return Err(SessionError::UnknownSession(*id)),
+                    }
+                }
+            }
             if from == SessionPhase::Released {
                 return Err(SessionError::InvalidTransition(format!(
                     "stop 需要活动相位, 实际 {from:?} (double-stop 防护)"
@@ -1425,12 +1786,39 @@ impl SessionManager {
     /// (a) per-claim Reservation TTL 到期 → Registry Expire + Session crash-cleanup；
     /// (b) lease 续期 (剩余 < renew_window → renew); (c) 过期租约清扫 (leases.health())。
     pub fn tick(&self) {
+        // W2-LIFECYCLE-01: finish timed-out starts whose backend result has
+        // arrived. Cleanup goes through the same confirmed-teardown rollback as
+        // any other start failure; tick never invents a second lifecycle owner.
+        self.drain_abandoned_starts();
         let now = Self::now_ms();
+
+        // Active-phase holders are excluded from reservation expiry: a slow
+        // start or in-flight stop still owns its device/output claims. The race
+        // with start's own renew is closed inside start() (renew before
+        // Starting); this snapshot closes the slow-start side.
+        let active_holders: HashSet<Uuid> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| {
+                matches!(
+                    i.session.phase,
+                    SessionPhase::Binding
+                        | SessionPhase::Starting
+                        | SessionPhase::Running
+                        | SessionPhase::Stopping
+                        | SessionPhase::Degraded
+                        | SessionPhase::Recovery
+                )
+            })
+            .map(|i| i.holder)
+            .collect();
 
         // (a) Resource Registry 是 Reservation TTL truth owner。先全局扫描各 claim 自己的
         // expires_at，再按 holder 收敛 Session；任一 claim 到期都会 Abort 同 holder
         // 其余 Reserved claims，避免多资源 Session 留下半套预留。
-        let expired = self.resources.expire_due(now);
+        let expired = self.resources.expire_due_excluding(now, &active_holders);
         let mut expired_by_holder: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for item in expired {
             expired_by_holder
@@ -1750,6 +2138,45 @@ impl SessionManager {
         journal: &[CompletedStep],
         reason: &str,
     ) -> Result<(), SessionError> {
+        self.rollback_start_journal_with(
+            id,
+            holder,
+            backend,
+            journal,
+            reason,
+            StartRollback::Failed,
+        )
+    }
+
+    /// Cancellation path for a start that lost the race to stop/timeout. Same
+    /// confirmed-teardown ordering, but the final phase is Released.
+    fn rollback_canceled_start(
+        &self,
+        id: &SessionId,
+        holder: &Uuid,
+        backend: &Arc<dyn MediaBackend>,
+        journal: &[CompletedStep],
+        reason: &str,
+    ) -> Result<(), SessionError> {
+        self.rollback_start_journal_with(
+            id,
+            holder,
+            backend,
+            journal,
+            reason,
+            StartRollback::Canceled,
+        )
+    }
+
+    fn rollback_start_journal_with(
+        &self,
+        id: &SessionId,
+        holder: &Uuid,
+        backend: &Arc<dyn MediaBackend>,
+        journal: &[CompletedStep],
+        reason: &str,
+        disposition: StartRollback,
+    ) -> Result<(), SessionError> {
         // reverse walk: 句柄即时逆序 stop; AllocationAcquired/LeasesHeld 归入
         // 固定后段 (安全序: 句柄 teardown 全部完成前不得释放 allocation)。
         let mut allocated = false;
@@ -1776,6 +2203,7 @@ impl SessionManager {
                 if let Some(inner) = guard.get_mut(id) {
                     inner.session.phase = SessionPhase::Stopping;
                     inner.stop_in_flight = false;
+                    inner.start_in_flight = false;
                     inner.session.pipeline = None;
                     inner.session.inputs.clear();
                     for h in &confirmed {
@@ -1815,12 +2243,37 @@ impl SessionManager {
             self.rollback_lease_and_reservation(id, holder);
         }
         self.release_output_claims(id);
-        let _ = self.set_phase(id, SessionPhase::StartFailed);
-        self.emit(RuntimeEvent::SessionFailed {
-            session_id: id.0,
-            reason: reason.to_string(),
-        });
-        self.emit_released_projection_once(id);
+        {
+            let mut guard = self.sessions.lock().unwrap();
+            if let Some(inner) = guard.get_mut(id) {
+                inner.start_in_flight = false;
+                inner.session.pipeline = None;
+                inner.session.inputs.clear();
+            }
+        }
+        self.stop_hooks.lock().unwrap().remove(id);
+        self.pending_starts.lock().unwrap().remove(id);
+        match disposition {
+            StartRollback::Failed => {
+                let _ = self.set_phase(id, SessionPhase::StartFailed);
+                self.emit(RuntimeEvent::SessionFailed {
+                    session_id: id.0,
+                    reason: reason.to_string(),
+                });
+                self.emit_released_projection_once(id);
+            }
+            StartRollback::Canceled => {
+                // Starting → Stopping → Released: resources are released only
+                // after every backend.stop above was confirmed.
+                let _ = self.set_phase(id, SessionPhase::Stopping);
+                let _ = self.set_phase(id, SessionPhase::Released);
+                tracing::info!(
+                    session = %id.0,
+                    reason = %reason,
+                    "start canceled; confirmed teardown completed and resources released"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2944,6 +3397,76 @@ mod tests {
     }
 
     // ── SESSION-RT-01 ───────────────────────────────────────────────────────────
+    // W2-LIFECYCLE-01 test double: backend.start blocks until released, so a
+    // start can be cancelled/timed out deterministically without relying on
+    // scheduler timing.
+    struct BlockingStartBackend {
+        entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        stops: std::sync::atomic::AtomicU64,
+        starts: std::sync::atomic::AtomicU64,
+    }
+
+    impl BlockingStartBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                release: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                stops: std::sync::atomic::AtomicU64::new(0),
+                starts: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+
+        fn wait_entered(&self) {
+            let (lock, wake) = &*self.entered;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = wake.wait(entered).unwrap();
+            }
+        }
+
+        fn release(&self) {
+            let (lock, wake) = &*self.release;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+    }
+
+    impl MediaBackend for BlockingStartBackend {
+        fn instantiate(
+            &self,
+            _plan: &crate::pipeline::PipelinePlan,
+        ) -> Result<PipelineHandle, crate::pipeline::PipelineError> {
+            Ok(PipelineHandle(700))
+        }
+        fn start(&self, _handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            {
+                let (lock, wake) = &*self.entered;
+                *lock.lock().unwrap() = true;
+                wake.notify_all();
+            }
+            let (lock, wake) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = wake.wait(released).unwrap();
+            }
+            Ok(())
+        }
+        fn stop(&self, _handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn recover(&self, _handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
+            Ok(())
+        }
+        fn observe(
+            &self,
+            _handle: &PipelineHandle,
+        ) -> Vec<crate::pipeline_events::PipelineBusEvent> {
+            Vec::new()
+        }
+    }
 
     #[test]
     fn session_rt_01_state_machine_rejects_released_to_running() {
@@ -3180,6 +3703,7 @@ mod tests {
             default_lease_ttl: Duration::from_secs(120),
             lease_renew_window: Duration::from_secs(1_000_000),
             reservation_window_ms: 30_000,
+            ..SessionTuning::default()
         };
         let mgr = manager_with(Arc::new(MockBackend), &devices, lm, tuning);
         let sid = mgr.create(intent_for(&devices[0])).expect("create 应通过");
@@ -4398,5 +4922,201 @@ mod tests {
             "E-6: close 后 hook 条目必不存在（零 Runtime 引用滞留）"
         );
         assert!(mgr.status(&sid).is_none(), "会话已从表移除");
+    }
+
+    // ── W2-LIFECYCLE-01：Starting 取消 / 有界等待 / 迟到成功栅栏 ─────────────
+
+    #[test]
+    fn w2_lifecycle_start_timeout_does_not_publish_running_and_keeps_resources() {
+        let devices = mock_devices();
+        let device_id = devices[0].device_id;
+        let lm = Arc::new(InMemoryLm::new());
+        let backend = BlockingStartBackend::new();
+        let tuning = SessionTuning {
+            start_timeout: Duration::from_millis(80),
+            start_cancel_wait: Duration::from_millis(40),
+            ..SessionTuning::default()
+        };
+        let mgr = manager_with(backend.clone(), &devices, lm.clone(), tuning);
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        let err = mgr.start(&sid).expect_err("blocked start must time out");
+        assert!(matches!(err, SessionError::StartTimedOut(_)), "{err:?}");
+        backend.wait_entered();
+
+        let status = mgr.status(&sid).expect("status");
+        assert_eq!(status.phase, SessionPhase::Starting);
+        assert!(
+            status.pipeline.is_none(),
+            "timed-out start must not publish Running"
+        );
+        assert!(
+            status.inputs.is_empty(),
+            "timed-out start must not expose handles"
+        );
+        assert!(lm.is_valid(&device_id), "lease must remain held");
+        mgr.resources.with_inner(|reg| {
+            assert!(
+                reg.resources
+                    .iter()
+                    .all(|r| r.state == crate::resource::ResourceState::Allocated),
+                "allocation must remain held while backend.start is unresolved"
+            );
+        });
+
+        // Stop during Starting is a cancellation request, not a release: the
+        // backend has not confirmed death yet, so this must be StopPending and
+        // every resource must stay owned.
+        let stop_err = mgr.stop(&sid).expect_err("blocked start cannot stop yet");
+        assert!(
+            matches!(stop_err, SessionError::StopPending),
+            "{stop_err:?}"
+        );
+        assert_eq!(mgr.status(&sid).unwrap().phase, SessionPhase::Starting);
+        assert!(
+            lm.is_valid(&device_id),
+            "StopPending must not release the lease"
+        );
+        mgr.resources.with_inner(|reg| {
+            assert!(
+                reg.resources
+                    .iter()
+                    .all(|r| r.state == crate::resource::ResourceState::Allocated),
+                "StopPending must not release allocation"
+            );
+        });
+
+        // Late success arrives after the bounded wait: it must be fenced by
+        // cancellation and cleaned via confirmed teardown, never Running.
+        backend.release();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut phase = mgr.status(&sid).unwrap().phase;
+        while phase != SessionPhase::Released && std::time::Instant::now() < deadline {
+            mgr.tick();
+            phase = mgr.status(&sid).unwrap().phase;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            phase,
+            SessionPhase::Released,
+            "late success must be canceled"
+        );
+        let status = mgr.status(&sid).expect("released session");
+        assert!(status.pipeline.is_none());
+        assert!(status.inputs.is_empty());
+        assert!(
+            !lm.is_valid(&device_id),
+            "canceled start must release the lease"
+        );
+        mgr.resources.with_inner(|reg| {
+            assert!(
+                reg.resources
+                    .iter()
+                    .all(|r| r.state == crate::resource::ResourceState::Available),
+                "canceled start must release allocation"
+            );
+        });
+        assert_eq!(
+            backend.stops.load(Ordering::SeqCst),
+            1,
+            "canceled late start must go through confirmed backend.stop"
+        );
+        mgr.close(&sid).expect("close released session");
+    }
+
+    #[test]
+    fn w2_lifecycle_duplicate_stop_during_starting_is_idempotent_after_teardown() {
+        let devices = mock_devices();
+        let device_id = devices[0].device_id;
+        let lm = Arc::new(InMemoryLm::new());
+        let backend = BlockingStartBackend::new();
+        let tuning = SessionTuning {
+            start_timeout: Duration::from_secs(5),
+            start_cancel_wait: Duration::from_secs(5),
+            ..SessionTuning::default()
+        };
+        let mgr = Arc::new(manager_with(backend.clone(), &devices, lm.clone(), tuning));
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        let start = {
+            let mgr = mgr.clone();
+            std::thread::spawn(move || mgr.start(&sid))
+        };
+        backend.wait_entered();
+
+        let stop1 = {
+            let mgr = mgr.clone();
+            std::thread::spawn(move || mgr.stop(&sid))
+        };
+        let stop2 = {
+            let mgr = mgr.clone();
+            std::thread::spawn(move || mgr.stop(&sid))
+        };
+        // Both stops must have recorded cancellation and be waiting, not
+        // releasing resources while backend.start is still in flight.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(mgr.status(&sid).unwrap().phase, SessionPhase::Starting);
+        assert!(lm.is_valid(&device_id));
+
+        backend.release();
+        let start_result = start.join().expect("start thread");
+        assert!(
+            matches!(start_result, Err(SessionError::StartCancelled)),
+            "late start must be canceled: {start_result:?}"
+        );
+        assert!(stop1.join().expect("stop1").is_ok());
+        assert!(stop2.join().expect("stop2").is_ok());
+        assert_eq!(mgr.status(&sid).unwrap().phase, SessionPhase::Released);
+        assert_eq!(
+            backend.stops.load(Ordering::SeqCst),
+            1,
+            "duplicate stop must not double-run backend.stop"
+        );
+        assert!(!lm.is_valid(&device_id));
+        mgr.close(&sid).expect("close released session");
+    }
+
+    #[test]
+    fn w2_lifecycle_tick_does_not_expire_or_release_a_slow_starting_session() {
+        let devices = mock_devices();
+        let device_id = devices[0].device_id;
+        let lm = Arc::new(InMemoryLm::new());
+        let backend = BlockingStartBackend::new();
+        let tuning = SessionTuning {
+            // Reservation/lease windows deliberately shorter than the blocked
+            // backend.start: Starting must be excluded from expiry cleanup.
+            default_lease_ttl: Duration::from_millis(80),
+            lease_renew_window: Duration::from_millis(60),
+            reservation_window_ms: 20,
+            start_timeout: Duration::from_secs(5),
+            ..SessionTuning::default()
+        };
+        let mgr = Arc::new(manager_with(backend.clone(), &devices, lm.clone(), tuning));
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        let start = {
+            let mgr = mgr.clone();
+            std::thread::spawn(move || mgr.start(&sid))
+        };
+        backend.wait_entered();
+        std::thread::sleep(Duration::from_millis(120));
+        for _ in 0..3 {
+            mgr.tick();
+        }
+        assert_eq!(
+            mgr.status(&sid).unwrap().phase,
+            SessionPhase::Starting,
+            "tick must not terminate a slow Starting session"
+        );
+        assert!(
+            lm.is_valid(&device_id),
+            "tick must renew the lease while Starting"
+        );
+
+        backend.release();
+        start
+            .join()
+            .expect("start thread")
+            .expect("start completes");
+        assert_eq!(mgr.status(&sid).unwrap().phase, SessionPhase::Running);
+        mgr.stop(&sid).expect("stop running session");
+        assert!(!lm.is_valid(&device_id));
     }
 }

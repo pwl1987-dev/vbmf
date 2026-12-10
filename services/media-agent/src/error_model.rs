@@ -78,6 +78,12 @@ pub fn classify_session_error(err: &SessionError) -> ErrorClassification {
         SessionError::Pipeline(_) => ErrorClassification::RetryableFailure,
         // 后端暂时不可用。
         SessionError::BackendUnavailable(_) => ErrorClassification::RetryableFailure,
+        // W2-LIFECYCLE-01: cancellation/timing outcomes are retryable in the
+        // sense that the caller can poll/stop/close again after teardown.
+        SessionError::StopPending => ErrorClassification::RetryableFailure,
+        SessionError::StartTimedOut(_) => ErrorClassification::RetryableFailure,
+        // Cancellation is an operator decision; resuming requires create().
+        SessionError::StartCancelled => ErrorClassification::PermanentFailure,
     }
 }
 
