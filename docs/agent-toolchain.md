@@ -2,7 +2,7 @@
 
 > 根目录 [`AGENTS.md`](../AGENTS.md) 只保留宪章；跑门禁或本地开发时再打开本文。
 
-**Canonical checkout**：`/home/ubuntu/dev/VBMF`（Development VM `ubuntu2604`）。
+**Canonical checkout**：源码权威 = GitHub live `main`；软件/真机验证副本 = BMD `10.30.15.10:/home/lytv/vbmf-check/media-agent`。本地 macOS 只做编辑/文档（无法完整编译 BMD/GStreamer 组合）。
 
 ## Rust Runtime（media-agent）
 
@@ -44,7 +44,10 @@
 - Long Stability v3：`r64-probe/`（manifest、`VBMF_MACHINE_ID`、exact binary pin）。
 - 证据目录：`evidence/bmd-10.30.15.10/`（按需 Read，勿整库索引）。
 
-## Legacy VM executors（仅显式 dispatch）
+## Legacy VM executors（历史，当前环境不存在）
+
+> 旧 Development VM `ubuntu2604:/home/ubuntu/dev` 已不在当前拓扑；以下仅作历史记录，不默认执行。
+> 当前执行者 = 本机 Agent（单 Writer）；Pi/Claude 仅在用户显式 dispatch 时使用。
 
 ```bash
 /home/ubuntu/dev/_shared/bin/run-pi-agent.sh …
