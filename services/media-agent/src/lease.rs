@@ -2,7 +2,7 @@
 //! Frozen interface per SoT §15.2 (MEDIA-02). Gate 2.3 adds in-memory impl.
 #![allow(dead_code)] // Gate 2.x: 部分接口尚未被上层调用, 编译期静音。
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -238,20 +238,21 @@ impl Default for InMemoryLeaseManager {
     }
 }
 
+/// Fail-closed expiry: an unrepresentable/overflowing TTL must be treated as
+/// expired, never as "never expires" (2026-12-10 audit). TTL is config-owned
+/// today (60s), but a silent fail-open is the wrong default.
+fn expiry_of(acquired_at: DateTime<Utc>, ttl: std::time::Duration) -> Option<DateTime<Utc>> {
+    chrono::Duration::from_std(ttl)
+        .ok()
+        .and_then(|ttl| acquired_at.checked_add_signed(ttl))
+}
+
 fn is_expired(l: &DeviceLease) -> bool {
-    let expiry = l
-        .acquired_at
-        .checked_add_signed(Duration::from_std(l.ttl).unwrap_or(Duration::MAX))
-        .unwrap_or(Utc::now());
-    Utc::now() > expiry
+    expiry_of(l.acquired_at, l.ttl).is_none_or(|expiry| Utc::now() > expiry)
 }
 
 fn runtime_is_expired(l: &RuntimeLease) -> bool {
-    let expiry = l
-        .acquired_at
-        .checked_add_signed(Duration::from_std(l.ttl).unwrap_or(Duration::MAX))
-        .unwrap_or(Utc::now());
-    Utc::now() > expiry
+    expiry_of(l.acquired_at, l.ttl).is_none_or(|expiry| Utc::now() > expiry)
 }
 
 impl LeaseManager for InMemoryLeaseManager {
@@ -410,15 +411,8 @@ impl LeaseManager for InMemoryLeaseManager {
 
     fn health(&self) -> Vec<DeviceLease> {
         let mut guard = self.leases.lock().unwrap();
-        let now = Utc::now();
         // 自动清理过期硬件租约(对应状态机 "租约过期 → RECOVERING/READY")。
-        guard.retain(|_, l| {
-            let expiry = l
-                .acquired_at
-                .checked_add_signed(Duration::from_std(l.ttl).unwrap_or(Duration::MAX))
-                .unwrap_or(now);
-            now <= expiry
-        });
+        guard.retain(|_, l| !is_expired(l));
         drop(guard);
 
         // Network leases live in the typed table and must share the same
@@ -619,6 +613,20 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         let _ = lm.health();
         assert!(!lm.is_key_active(&key));
+    }
+
+    #[test]
+    fn absurd_ttl_is_fail_closed() {
+        // An unrepresentable TTL must not become "never expires".
+        let lm = InMemoryLeaseManager::new();
+        let id = Uuid::new_v4();
+        lm.acquire(&id, "session-a", std::time::Duration::from_secs(u64::MAX))
+            .unwrap();
+        assert!(
+            !lm.is_valid(&id),
+            "overflowing TTL is expired, not infinite"
+        );
+        assert!(lm.health().is_empty(), "sweep removes the invalid lease");
     }
 
     #[test]
