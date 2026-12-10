@@ -49,6 +49,12 @@ pub struct GStreamerPipelineController {
     /// 管线复活成孤儿（设备被占、会话已释放）。
     #[cfg(feature = "gstreamer-backend")]
     retired: Mutex<std::collections::HashSet<PipelineHandle>>,
+    /// W1 audit: per-handle recover in-flight set. Two concurrent recover calls
+    /// used to build two Playing pipelines; the loser was dropped without
+    /// teardown (GLib thread + DeckLink leak). The loser now fails fast and the
+    /// supervisor retries next tick.
+    #[cfg(feature = "gstreamer-backend")]
+    recovering: Mutex<std::collections::HashSet<PipelineHandle>>,
     /// A2-8-02-G/H: Bridge 观测统计——分流分支 pad probe 实测（帧计数/
     /// 最后 PTS/三态单调, 按 (handle, channel, plane)）。runtime
     /// observation fact, 与 GstInstance.media_taps 静态簿记严格分层
@@ -180,6 +186,18 @@ impl GstInstance {
     }
 }
 
+#[cfg(feature = "gstreamer-backend")]
+struct RecoverGuard<'a> {
+    ctrl: &'a GStreamerPipelineController,
+    handle: PipelineHandle,
+}
+#[cfg(feature = "gstreamer-backend")]
+impl Drop for RecoverGuard<'_> {
+    fn drop(&mut self) {
+        self.ctrl.recovering.lock().unwrap().remove(&self.handle);
+    }
+}
+
 /// RH-BUS-02: Bus watch 投递策略（**per-instance** fatal overflow fallback）。
 ///
 /// - 成功 `try_send` ⇒ 零 fallback（无重复投递——旧全局槽在 send 成功时也
@@ -238,6 +256,8 @@ impl GStreamerPipelineController {
             recover_plans: Mutex::new(HashMap::new()),
             #[cfg(feature = "gstreamer-backend")]
             retired: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "gstreamer-backend")]
+            recovering: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "gstreamer-backend")]
             bridge_stats: std::sync::Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "gstreamer-backend")]
@@ -325,9 +345,26 @@ impl GStreamerPipelineController {
         }
     }
 
+    /// RAII recover-in-flight exclusion (see `recovering`).
+    #[cfg(feature = "gstreamer-backend")]
+    fn begin_recover(&self, handle: &PipelineHandle) -> Result<RecoverGuard<'_>, PipelineError> {
+        let mut in_flight = self.recovering.lock().unwrap();
+        if !in_flight.insert(*handle) {
+            return Err(PipelineError::StartFailed(format!(
+                "recover already in progress for {handle:?}"
+            )));
+        }
+        drop(in_flight);
+        Ok(RecoverGuard {
+            ctrl: self,
+            handle: *handle,
+        })
+    }
+
     pub fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
         #[cfg(feature = "gstreamer-backend")]
         {
+            let _recover_guard = self.begin_recover(handle)?;
             let plan = {
                 // 先取实例内计划（正常路径），实例缺席时回退到独立计划登记表——
                 // 上一次 recover 失败已把实例移除，若只依赖实例，handle 将永久
@@ -397,6 +434,12 @@ impl GStreamerPipelineController {
             }
             // STAB-O4 E4-1: 旧实例 anatomy 移除 (build_pipeline 随后重注册新实例)。
             crate::pipeline_events::ingest_anatomy_remove(handle);
+            // Bridge observations are generation-scoped; never replay old
+            // frames/PTS/sticky monotonicity into the rebuilt pipeline.
+            self.bridge_stats
+                .lock()
+                .unwrap()
+                .retain(|(h, _, _), _| h != handle);
             // 重建统一 GstPipeline (新 bus channel).
             let (bus_tx, bus_rx) = sync_channel::<PipelineBusEvent>(256);
             let (pipeline, thread, stop_flag, fatal_fallback) =
@@ -409,6 +452,7 @@ impl GStreamerPipelineController {
                 stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = thread.join();
                 let _ = pipeline.set_state(gstreamer::State::Null);
+                crate::pipeline_events::ingest_anatomy_remove(handle);
                 return Err(PipelineError::StartFailed(format!("pipeline play: {e}")));
             }
             // 2026-12-10 复核（stop/recover 竞态）：retired 锁内完成「退休检查 +
@@ -420,6 +464,7 @@ impl GStreamerPipelineController {
                     stop_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = thread.join();
                     let _ = pipeline.set_state(gstreamer::State::Null);
+                    crate::pipeline_events::ingest_anatomy_remove(handle);
                     return Err(PipelineError::StartFailed(format!(
                         "pipeline handle 已 stop，recover 拒绝复活: {handle:?}"
                     )));
@@ -537,6 +582,12 @@ impl MediaBackend for GStreamerPipelineController {
             .remove(handle);
         // STAB-O4 E4-1: 终态注销同律清理 anatomy 条目 (防观测表泄漏)。
         crate::pipeline_events::ingest_anatomy_remove(handle);
+        // Bridge observations are generation-scoped: never carry old frames/PTS
+        // into a new pipeline that reuses the handle.
+        self.bridge_stats
+            .lock()
+            .unwrap()
+            .retain(|(h, _, _), _| h != handle);
         self.recover_plans.lock().unwrap().remove(handle);
         Ok(())
     }
@@ -1710,6 +1761,64 @@ mod rh_bus_02_deliver_tests {
             DROPPED_BUS_EVENTS.load(Ordering::SeqCst),
             dropped_before + 1,
             "溢出 metric 保留 (全局计数)"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "gstreamer-backend"))]
+mod recover_guard_tests {
+    use super::*;
+
+    #[test]
+    fn recover_in_flight_guard_rejects_second_and_releases_on_drop() {
+        let ctrl = GStreamerPipelineController::new();
+        let h = PipelineHandle(777_001);
+        let guard = ctrl.begin_recover(&h).expect("first recover");
+        assert!(
+            ctrl.begin_recover(&h).is_err(),
+            "second concurrent recover must fail fast"
+        );
+        drop(guard);
+        assert!(
+            ctrl.begin_recover(&h).is_ok(),
+            "in-flight entry released on guard drop"
+        );
+    }
+
+    #[test]
+    fn stop_and_recover_clear_bridge_stats_for_handle() {
+        let ctrl = GStreamerPipelineController::new();
+        let h = ctrl
+            .prepare(&PipelinePlan::self_test())
+            .expect("prepare self-test");
+        ctrl.start(&h).expect("start");
+        ctrl.bridge_stats
+            .lock()
+            .unwrap()
+            .insert((h, "ch".into(), "video"), BridgeStat::default());
+        ctrl.recover(&h).expect("recover");
+        assert!(
+            !ctrl
+                .bridge_stats
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(hh, _, _)| *hh == h),
+            "recover must reset bridge generation"
+        );
+        ctrl.bridge_stats
+            .lock()
+            .unwrap()
+            .insert((h, "ch".into(), "video"), BridgeStat::default());
+        ctrl.stop(&h).expect("stop");
+        assert!(
+            !ctrl
+                .bridge_stats
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(hh, _, _)| *hh == h),
+            "stop must remove bridge stats"
         );
     }
 }
