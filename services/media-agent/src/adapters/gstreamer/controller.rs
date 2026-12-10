@@ -10,8 +10,8 @@
 #[cfg(feature = "gstreamer-backend")]
 use crate::contracts::backend::MediaBackend;
 use crate::pipeline::{
-    src_props, PipelineController, PipelineError, PipelineHandle, PipelineHealth, PipelinePlan,
-    DROPPED_BUS_EVENTS, NEXT_PIPELINE_ID, OBSERVER_QUEUE,
+    src_props, PipelineError, PipelineHandle, PipelineHealth, PipelinePlan, DROPPED_BUS_EVENTS,
+    NEXT_PIPELINE_ID, OBSERVER_QUEUE,
 };
 #[cfg(feature = "gstreamer-backend")]
 use glib;
@@ -229,8 +229,8 @@ impl Default for GStreamerPipelineController {
     }
 }
 
-impl PipelineController for GStreamerPipelineController {
-    fn prepare(&self, plan: &PipelinePlan) -> Result<PipelineHandle, PipelineError> {
+impl GStreamerPipelineController {
+    pub fn prepare(&self, plan: &PipelinePlan) -> Result<PipelineHandle, PipelineError> {
         #[cfg(feature = "gstreamer-backend")]
         {
             let handle = PipelineHandle(NEXT_PIPELINE_ID.fetch_add(1, Ordering::SeqCst));
@@ -277,7 +277,7 @@ impl PipelineController for GStreamerPipelineController {
         }
     }
 
-    fn start(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
+    pub fn start(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
         #[cfg(feature = "gstreamer-backend")]
         {
             // 统一 GstPipeline: 单一 set_state(Playing) 同时启动 video+audio 两路 (P1-4).
@@ -302,7 +302,7 @@ impl PipelineController for GStreamerPipelineController {
         }
     }
 
-    fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
+    pub fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
         #[cfg(feature = "gstreamer-backend")]
         {
             let plan = {
@@ -471,13 +471,13 @@ impl PipelineController for GStreamerPipelineController {
 
 #[cfg(feature = "gstreamer-backend")]
 // P0-2: MediaBackend 方法形状对齐冻结契约 (instantiate/start/stop/recover/observe);
-// 实现委托旧 `PipelineController` trait 方法 (prepare/recover 语义不变) 与固有 poll_bus。
+// 实现委托 controller 的固有生命周期方法 (prepare/start/recover) 与固有 poll_bus。
 impl MediaBackend for GStreamerPipelineController {
     fn instantiate(&self, plan: &PipelinePlan) -> Result<PipelineHandle, PipelineError> {
-        <Self as PipelineController>::prepare(self, plan)
+        GStreamerPipelineController::prepare(self, plan)
     }
     fn start(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
-        <Self as PipelineController>::start(self, handle)
+        GStreamerPipelineController::start(self, handle)
     }
     /// P0-2 补齐契约 `stop`: 通知 Bus watch 退出 + `set_state(Null)` 释放 DeckLink +
     /// 从实例表/健康表移除 (防句柄与健康条目泄漏)。
@@ -518,7 +518,7 @@ impl MediaBackend for GStreamerPipelineController {
         Ok(())
     }
     fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
-        <Self as PipelineController>::recover(self, handle)
+        GStreamerPipelineController::recover(self, handle)
     }
     fn observe(&self, handle: &PipelineHandle) -> Vec<PipelineBusEvent> {
         GStreamerPipelineController::poll_bus(self, handle)
@@ -549,9 +549,9 @@ impl crate::contracts::diagnostic::DiagnosticFaultInjection for GStreamerPipelin
 
 impl GStreamerPipelineController {
     /// 构造 decklinkvideosrc/audiosrc → video/x-raw → appsink 的采集 pipeline (P0-2 修复核心).
-    /// 仅构建 + 注册 appsink 回调, **不**立即 Playing; Playing 由 `PipelineController::start` 负责
+    /// 仅构建 + 注册 appsink 回调, **不**立即 Playing; Playing 由 `start` 负责
     /// (统一生命周期: prepare 构建 → start 播放 → recover 重建+播放). 旧 `launch()` 已被此拆分取代,
-    /// 不再作为绕过 `PipelineController` 的第二入口.
+    /// 不再作为绕过 `start` 的第二入口.
     ///
     /// 注: appsink 当前用作 MEDIA-RT-01 首帧/PTS acceptance 探针; 最终生产媒体出口
     /// (Normalize → FRAME/MASTER SWITCH → Encode → SRS) 待 A2+ 实现 (用户复核 §十三).

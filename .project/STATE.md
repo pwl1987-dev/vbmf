@@ -19,8 +19,8 @@
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
 - 本轮 owner 指令（2026-12-10）：生产就绪整改 + 架构精简 + 技术债治理 + 可靠性验证；单 Writer；
   `main` 唯一开发主线；禁止 force push / 历史重写 / 新建临时开发分支。
-- 当前 Work Packet：`W0-AUTHORITY-01`（本文件 + frozen Contract 对账）。随后
-  `W0-CODE-01..04`（有界代码精简）、`W0-AUDIT-01`（LeaseManager 证据审计）、`W1-AUDIT-01`（Principal Engineer 审计）。
+- 当前 Work Packet：`W0-CODE-02`（`RuntimeEventMapper` 自由函数化）；`W0-AUTHORITY-01`、`W0-CODE-01` 已完成。
+  随后 `W0-CODE-03..04`（诊断注入/gates 精简）、`W0-AUDIT-01`（LeaseManager 证据审计）、`W1-AUDIT-01`（Principal Engineer 审计）。
 - RD-01A 功能实现不在本轮队列；改 frozen Contract 须 assigned packet + owner/协调者审查。
 - 不自行宣称 COMPLETE / stability verified；BMD 证据必须绑定 exact commit / binary / Desktop Video / kernel。
 
@@ -31,41 +31,45 @@
 | 2026-12-10 | 五个 hardening PR 合并入 `main` | #122 `6a1d114` 生产监督接线 + lease owner 代际；#123 `9fde621` fail-closed stop + FFmpeg HLS 续号；#125 `c16899c` FFmpeg agent_state reducer + HLS 分片证据；#126 `ce93418` RTMP 帧进度证据 + 真实 HLS 连续性回归；#127 `c9f84dc` per-pipeline Bus 丢弃/ClockLost 归因 |
 | 2026-12-10 | 五 PR 软件验证（BMD check clone） | mock 569 passed；ffmpeg 400 passed（2 ignored real-binary）；clippy `-D warnings` mock/ffmpeg PASS；gstreamer check + clippy PASS；fmt PASS；ARCH-PORTABILITY-01 PASS；真实 HLS 连续性 ignored test 在 BMD 4.08s PASS |
 | 2026-12-10 | GitHub CI @ `c9f84dc` | 9/9 check runs success：rust-format / rust-test-matrix / rust-clippy / hardware-test-compile / architecture-portability / gstreamer-build / session-lifecycle / v3-harness-tooling / control-plane |
+| 2026-12-10 | `W0-CODE-01` 折叠 `PipelineController` | 删除单实现 trait；`prepare/start/recover` 改为 `GStreamerPipelineController` 固有方法；BMD check：default/mock/simulation/ffmpeg/bmd+ffmpeg/bmd+gstreamer 全 PASS；mock 569 / ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS |
 | 2026-11-27 | PR-STAB-01 v3 ladder 三档 PASS（历史绑定） | 2h / 8h / 24h 全 PASS；绑定 Runtime `8b68f7b4` / binary `c569aca7` / Desktop Video `16.5a1` / kernel `7.0.0-44-generic`。**仅对该四元组成立，当前 main 已失效** |
 | 2026-11-27 | WCO-01 operator UI 落 main | `4188981`（PR-STAB 账本）/ `51359bf`（WCO-01A/B/C） |
 | 2026-12-10 | 旧 M0 文档工作保全 | PR #116 `feat/m0-doc-gate-required-context`（tip `c3e59d5`）与本地 stash 双份保全；未合并、未修改、未关闭 |
 
 ## 3. Current Task
 
-**`W0-AUTHORITY-01` — Authority 对账 + STATE/治理面语义压缩（进行中）。**
+**`W0-CODE-02` — `RuntimeEventMapper` trait → 自由函数（进行中）。**
 
 已完成：
-- 本地/远端/GitHub live `main` 三方对账；工作树旧 M0 改动已确认 100% 保存在 PR #116 分支后 park。
-- BMD 实际部署与运行制品核查；PR-STAB-01 历史绑定与当前 main 的关系判定。
-- frozen Contract 与最新代码的冲突扫描；`/health` 新增 `pipelines` 数组与 `Running` 不再直接派生 `Capturing` 两处文档冲突已定位。
-- `current-work.yaml` 消费者审计：无脚本/CI 依赖，仅文档引用。
+- `W0-AUTHORITY-01`：本地/远端/GitHub live `main` 对账；STATE 561KB→14KB；`current-work.yaml` 退役；
+  AGENTS/INDEX/cursor/toolchain/state-scope 引用更新；`RUNTIME_SESSION_MODEL` 生命周期与
+  `STANDALONE_MEDIA_AGENT_OPERATIONS` `/health` additive 字段完成代码对齐；exact-HEAD CI 9/9 green。
+- `W0-CODE-01`：`PipelineController` 单实现 trait 删除，生命周期方法并入
+  `GStreamerPipelineController` 固有 impl；`MediaBackend` 委托 inherent 方法；注释同步。
+  BMD 验证：default/mock/simulation/ffmpeg/bmd+ffmpeg/bmd+gstreamer check PASS；mock 569 /
+  ffmpeg 400（2 ignored）PASS；clippy mock/ffmpeg PASS；fmt PASS。
 
 剩余：
-- 更新 `AGENTS.md` / `docs/INDEX.md` / `docs/cursor-setup.md` / `docs/agent-toolchain.md` / `scripts/agent/state-scope.sh` 的旧 § 引用与双重 Authority。
-- 对 `STANDALONE_MEDIA_AGENT_OPERATIONS.md` 与 `RUNTIME_SESSION_MODEL.md` 做最小代码对齐（不改 wire/状态机语义）。
-- 提交并跑 exact-HEAD CI。
+- `W0-CODE-02`：删除 `RuntimeEventMapper`/`DefaultRuntimeEventMapper`，改为
+  `events::map_upstream` / `map_upstream_for_device` 自由函数；更新 supervisor 与单测。
+- `W0-CODE-03`：`DiagnosticFaultInjection` trait → 中性闭包注入面或 inherent method；保留注入能力。
+- `W0-CODE-04`：`gates` feature-gating + `required-features` + CI 全组合覆盖。
 
-**验收**：本文件 ≤ 约 250 行；无第二状态文件；所有状态词与 live main / CI / BMD 事实一致；
-`scripts/check_docs.py` 与 `scripts/test_check_docs.py` 实跑结果如实记录。
+**验收**：无行为变化；focused + 全量测试；BMD check/clippy；exact-HEAD CI；每包独立回滚。
 
 ## 4. Next Task
 
 按队列顺序，一次一个 Work Packet、独立提交、独立 CI、可独立回滚：
 
-1. `W0-CODE-01`：折叠 `PipelineController`（唯一实现 = `GStreamerPipelineController`；watchdog 已只依赖 `MediaBackend`）。
-2. `W0-CODE-02`：删除 `RuntimeEventMapper` trait → `events.rs` 自由函数（唯一实现 = 默认映射器）。
-3. `W0-CODE-03`：精简 `DiagnosticFaultInjection`（保留完整注入能力；改为中性闭包注入面或 inherent method）。
-4. `W0-CODE-04`：`gates` feature-gating + `required-features` + CI 覆盖所有受支持编译组合。
-5. `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；**证据不足不折叠**。
+1. `W0-CODE-03`：精简 `DiagnosticFaultInjection`（保留完整注入能力；改为中性闭包注入面或 inherent method）。
+2. `W0-CODE-04`：`gates` feature-gating + `required-features` + CI 覆盖所有受支持编译组合。
+3. `W0-AUDIT-01`：LeaseManager owner generation / release / 并发 / 进程死亡 / 重试语义证据审计；**证据不足不折叠**。
+4. `W1-AUDIT-01`：Principal Engineer 独立审计（含 FFmpeg 孤儿进程、Starting 窗口、HLS/证据可靠性）。
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `c9f84dcb1859ae4d06631fd3ff1b2f50a1f2bcc9`
+- 写入时 live `main` = `3b74ea5`（`W0-AUTHORITY-01` governance commit）；上一个代码锚点
+  `c9f84dcb1859ae4d06631fd3ff1b2f50a1f2bcc9`
   （本地 `main` = `origin/main` = GitHub live main；37 commits after `8b68f7b4`，其中 15 个触及 `services/media-agent`）。
 - 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
 - 工作树在 `W0-AUTHORITY-01` 开始前干净；PR #116 旧改动在 `stash@{0}` 与远端分支双份保全。
@@ -142,9 +146,9 @@
 
 | 顺序 | Packet | 状态 | 准出 |
 |---|---|---|---|
-| 1 | `W0-AUTHORITY-01` Authority 对账 + STATE 压缩 | IN PROGRESS | 本文件 + 引用更新 + exact-HEAD CI |
-| 2 | `W0-CODE-01` 折叠 `PipelineController` | READY | 无行为变化；全量测试/CI |
-| 3 | `W0-CODE-02` `RuntimeEventMapper` → 自由函数 | READY | 同上 |
+| 1 | `W0-AUTHORITY-01` Authority 对账 + STATE 压缩 | DONE | 14KB STATE + 引用更新 + exact-HEAD CI 9/9 |
+| 2 | `W0-CODE-01` 折叠 `PipelineController` | DONE | BMD 全组合 check/test/clippy PASS |
+| 3 | `W0-CODE-02` `RuntimeEventMapper` → 自由函数 | IN PROGRESS | 无行为变化；全量测试/CI |
 | 4 | `W0-CODE-03` 精简 `DiagnosticFaultInjection` | READY | 注入能力不减；gate 回归 |
 | 5 | `W0-CODE-04` gates feature-gating + CI | READY | 生产 lib 不编译 gates；CI 覆盖组合 |
 | 6 | `W0-AUDIT-01` LeaseManager 证据审计 | PENDING | 证据报告；结论前不折叠 |

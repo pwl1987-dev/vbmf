@@ -282,7 +282,7 @@ pub(crate) fn with_ingest_anatomy<R>(
 /// "哪一路出的错". 现结构化携带 `handle`(哪条管线) / `source`(哪个 element 发出) /
 /// `timestamp`(观测墙钟 ms) / `detail`(错误串/状态转移) / `severity`. 事件经专门 GLib
 /// MainContext 线程的 Bus watch 投递进 bounded mpsc channel, `poll_bus` 非阻塞 drain.
-/// C2: MediaBackend SPI 实现（复用既有 `PipelineController` + 固有 `poll_bus`）。
+/// C2: MediaBackend SPI 实现（复用 controller 固有 `prepare/start/recover` + `poll_bus`）。
 /// 物理迁移到中性模块 `pipeline_events` (C7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineBusEvent {

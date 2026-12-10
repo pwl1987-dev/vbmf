@@ -132,7 +132,7 @@ fn main() {
     //     真机 GStreamer 启动后, 该探针仅限 `hardware-test` feature, 避免争用同一块卡.
     //   * canonical 媒体采集 = GStreamer `decklinkvideosrc` + `decklinkaudiosrc`
     //     (Phase 0.6). CAP-01 的 MEDIA-RT-01 (真实 SDI → GStreamer → RAW →
-    //     first buffer) 由 `PipelineController` 拥有.
+    //     first buffer) 由 controller 的 `prepare/start` 生命周期拥有.
     #[cfg(feature = "bmd-provider")]
     {
         // MEDIA-RT-01 自测模式 (MEDIA_AGENT_SELFTEST=1): 用 videotestsrc/audiotestsrc

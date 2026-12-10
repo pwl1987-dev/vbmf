@@ -5,7 +5,7 @@
 //! Supervisor 决策（只决策不碰 GStreamer——边界保留）→ backoff → recover。
 //! 归属: Runtime 层（main.rs 组合根与 gates bin 同源引用）。
 //!
-//! MEDIA-RT-01 watchdog (Supervisor → PipelineController.recover 运行时接线):
+//! MEDIA-RT-01 watchdog (Supervisor → MediaBackend.recover 运行时接线):
 //! 单向健康链 (回应 #9): GStreamer Bus → PipelineHealth → AgentState → Supervisor → Health API;
 //! 周期真 bus 监控 (Error/EOS/StateChanged) + appsink 计数 → MEDIA-RT-01 A1-A4/B1-B4/C1-C4 →
 //! 错误报告 Supervisor (决策引擎) → Restart → 重校 lease → recover;

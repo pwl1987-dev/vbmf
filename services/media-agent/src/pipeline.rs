@@ -635,13 +635,6 @@ pub enum PipelineError {
     StopFailed(String),
 }
 
-/// Pipeline Controller trait — 媒体运行时生命周期 (prepare/start/recover).
-pub trait PipelineController {
-    fn prepare(&self, plan: &PipelinePlan) -> Result<PipelineHandle, PipelineError>;
-    fn start(&self, handle: &PipelineHandle) -> Result<(), PipelineError>;
-    fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError>;
-}
-
 /// 管线句柄 (GStreamer 运行时实例标识).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PipelineHandle(pub u64);
