@@ -120,6 +120,98 @@ fn classify_network_exit(status: &ExitStatus, ring: &StderrRing) -> NetworkExitC
     NetworkExitClass::UnknownExit
 }
 
+/// One command handed to the long-lived spawner thread. `Command::spawn` runs
+/// on the spawner so `PR_SET_PDEATHSIG` binds to a thread whose lifetime equals
+/// the agent process, not to an internal-control connection thread.
+struct SpawnRequest {
+    command: Command,
+    reply: std::sync::mpsc::SyncSender<std::io::Result<Child>>,
+}
+
+/// Single long-lived thread that performs every FFmpeg `Command::spawn`.
+///
+/// Linux PDEATHSIG is tied to the *parent thread* (man 2 PR_SET_PDEATHSIG);
+/// spawning from a per-connection thread used to SIGKILL the media process as
+/// soon as the RPC connection closed. This thread lives for the backend's whole
+/// lifetime, so the signal now fires only when the agent process exits (all
+/// threads terminate) or this backend is dropped after child termination.
+struct ProcessSpawner {
+    tx: Option<std::sync::mpsc::Sender<SpawnRequest>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProcessSpawner {
+    fn new() -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+        let join = std::thread::Builder::new()
+            .name("vbmf-ffmpeg-spawner".into())
+            .spawn(move || {
+                while let Ok(mut request) = rx.recv() {
+                    let spawned = request.command.spawn();
+                    // Receiver gone (caller gave up): keep serving future requests.
+                    let _ = request.reply.send(spawned);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            join: Some(join),
+        })
+    }
+
+    fn spawn(&self, mut command: Command) -> std::io::Result<Child> {
+        // Process-lifetime binding belongs to the spawner, not to call sites:
+        // every child forked here is tied to the agent process (this thread
+        // outlives all RPC/recovery callers) and to a checked parent PID.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let expected_parent = std::process::id() as libc::pid_t;
+            // SAFETY: pre_exec runs post-fork/pre-exec; only async-signal-safe
+            // syscalls are used (prctl/getppid/_exit).
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // If the agent process died between fork and prctl, getppid()
+                    // is the reaper (PID 1 *or* a subreaper), never the PID
+                    // captured here. This covers both, unlike `== 1`.
+                    if libc::getppid() != expected_parent {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let (reply, response) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .as_ref()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "ffmpeg spawner stopped")
+            })?
+            .send(SpawnRequest { command, reply })
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "ffmpeg spawner stopped")
+            })?;
+        response.recv().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "ffmpeg spawner stopped")
+        })?
+    }
+}
+
+impl Drop for ProcessSpawner {
+    fn drop(&mut self) {
+        // Close the request channel first: a queued/in-flight spawn still gets
+        // its reply because the worker drains `rx` until senders are gone.
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            if join.join().is_err() {
+                tracing::error!("ffmpeg spawner thread panicked");
+            }
+        }
+    }
+}
+
 /// P1-5c: stdout progress reader handle + stderr capture handle + child.
 type SpawnPlanParts = (
     Child,
@@ -153,6 +245,11 @@ pub struct FFmpegBackend {
     /// Shared with the composition root so the session evidence probe can read
     /// per-pipeline frame progress (P1-5c).
     progress: Arc<FrameProgressRegistry>,
+    /// Lazily started long-lived spawner (all child processes are forked here).
+    spawner: Mutex<Option<ProcessSpawner>>,
+    /// W2 test seam: force the post-spawn reader-failure cleanup path.
+    #[cfg(test)]
+    fail_reader_spawn: bool,
 }
 
 impl Default for FFmpegBackend {
@@ -182,6 +279,9 @@ impl FFmpegBackend {
             test_args: None,
             instances: Mutex::new(HashMap::new()),
             progress: Arc::new(FrameProgressRegistry::new()),
+            spawner: Mutex::new(None),
+            #[cfg(test)]
+            fail_reader_spawn: false,
         }
     }
 
@@ -218,7 +318,17 @@ impl FFmpegBackend {
             test_args: Some(args.iter().map(|s| (*s).to_string()).collect()),
             instances: Mutex::new(HashMap::new()),
             progress: Arc::new(FrameProgressRegistry::new()),
+            spawner: Mutex::new(None),
+            #[cfg(test)]
+            fail_reader_spawn: false,
         }
+    }
+
+    #[cfg(test)]
+    fn with_reader_spawn_failure(binary: impl Into<PathBuf>, args: &[&str]) -> Self {
+        let mut backend = Self::with_test_command(binary, args);
+        backend.fail_reader_spawn = true;
+        backend
     }
 
     fn authorized_runtime_bindings(
@@ -616,6 +726,44 @@ impl FFmpegBackend {
         }
     }
 
+    /// All child processes are forked on the single spawner thread. The thread
+    /// is created lazily; if it died (panic), a later start recreates it so the
+    /// backend degrades to a failed start, never to an unrecoverable state.
+    fn spawn_child(&self, command: Command) -> std::io::Result<Child> {
+        let mut spawner = self
+            .spawner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if spawner.is_none() {
+            *spawner = Some(ProcessSpawner::new()?);
+        }
+        let result = spawner
+            .as_ref()
+            .expect("spawner initialized")
+            .spawn(command);
+        if result.is_err() {
+            // Drop a dead spawner (joins the worker); next start retries.
+            *spawner = None;
+        }
+        result
+    }
+
+    /// Shared failure cleanup: a child whose reader thread could not be
+    /// created must be killed, reaped, and any already-started stderr reader
+    /// joined (EOF after reap) before returning the start failure.
+    fn abort_spawn_for_reader_failure(
+        mut child: Child,
+        stderr_join: Option<std::thread::JoinHandle<()>>,
+        detail: String,
+    ) -> PipelineError {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(join) = stderr_join {
+            let _ = join.join();
+        }
+        PipelineError::StartFailed(detail)
+    }
+
     fn spawn_plan(
         &self,
         plan: &PipelinePlan,
@@ -633,29 +781,10 @@ impl FFmpegBackend {
         cmd.stdout(Stdio::piped());
         // New child generation: frame counters restart from zero.
         frame_progress.store(0, Ordering::SeqCst);
-        // Linux: bind the child's lifetime to this process. systemd
-        // KillMode=control-group covers the deployed unit, but manual runs,
-        // SIGKILL/OOM/abort and start-limit failures would otherwise leave an
-        // ffmpeg child holding the DeckLink/RTMP/HLS target.
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: pre_exec runs post-fork/pre-exec; only async-signal-safe
-            // syscalls are used (prctl/getppid/_exit).
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // Close the fork/prctl race: parent may already be gone.
-                    if libc::getppid() == 1 {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
-        }
-        let mut child = cmd.spawn().map_err(|e| {
+        // Linux: the spawner thread installs the PDEATHSIG/expected-parent guard on
+        // every Command before forking (see ProcessSpawner::spawn). The deployed
+        // systemd unit additionally covers the whole cgroup.
+        let mut child = self.spawn_child(cmd).map_err(|e| {
             PipelineError::StartFailed(format!(
                 "ffmpeg spawn failed (binary={}): {e}",
                 self.binary.display()
@@ -666,11 +795,11 @@ impl FFmpegBackend {
                 Some(pipe) => match Self::spawn_stderr_reader(pipe) {
                     Ok(parts) => Some(parts),
                     Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(PipelineError::StartFailed(format!(
-                            "ffmpeg stderr reader spawn failed: {e}"
-                        )));
+                        return Err(Self::abort_spawn_for_reader_failure(
+                            child,
+                            None,
+                            format!("ffmpeg stderr reader spawn failed: {e}"),
+                        ));
                     }
                 },
                 None => None,
@@ -678,18 +807,32 @@ impl FFmpegBackend {
         } else {
             None
         };
+        // Deterministic test seam: prove the reader-spawn failure cleanup path
+        // without relying on an OS thread-spawn failure. Per-instance, so
+        // parallel tests cannot observe it.
+        #[cfg(test)]
+        if self.fail_reader_spawn {
+            // Let the fake child reach its first instruction so the test can
+            // observe the pid it must reap; production failure paths have no
+            // such wait and kill immediately.
+            std::thread::sleep(Duration::from_millis(100));
+            let stderr_join = reader_parts.map(|(_, join)| join);
+            return Err(Self::abort_spawn_for_reader_failure(
+                child,
+                stderr_join,
+                "injected reader spawn failure".into(),
+            ));
+        }
         let progress_reader = match child.stdout.take() {
             Some(pipe) => match Self::spawn_progress_reader(pipe, frame_progress.clone()) {
                 Ok(handle) => Some(handle),
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some((_, join)) = reader_parts {
-                        let _ = join.join();
-                    }
-                    return Err(PipelineError::StartFailed(format!(
-                        "ffmpeg progress reader spawn failed: {e}"
-                    )));
+                    let stderr_join = reader_parts.map(|(_, join)| join);
+                    return Err(Self::abort_spawn_for_reader_failure(
+                        child,
+                        stderr_join,
+                        format!("ffmpeg progress reader spawn failed: {e}"),
+                    ));
                 }
             },
             None => None,
@@ -834,15 +977,58 @@ impl Drop for FFmpegBackend {
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for instance in instances.values_mut() {
-            if let Some(child) = instance.child.as_mut() {
-                let _ = Self::terminate(child);
+            let termination = match instance.child.as_mut() {
+                Some(child) => Self::terminate(child),
+                None => Ok(()),
+            };
+            match termination {
+                Ok(()) => {
+                    instance.child = None;
+                    // D9: no reader left behind on drop either.
+                    Self::reap_reader(instance);
+                }
+                Err(e) => {
+                    // Last-resort path: the child survived SIGTERM+SIGKILL.
+                    // Never block Drop joining readers that may still wait on
+                    // the live child's pipes, and never drop the Child handle
+                    // without arranging a reap. The spawner thread is stopped
+                    // below, which delivers PDEATHSIG(SIGKILL) to this child.
+                    tracing::error!(
+                        error = %e,
+                        "ffmpeg child survived termination during backend drop; \
+                         retaining it in a detached reaper"
+                    );
+                    if let Some(mut child) = instance.child.take() {
+                        let spawned = std::thread::Builder::new()
+                            .name("vbmf-ffmpeg-orphan-reaper".into())
+                            .spawn(move || {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                            });
+                        if let Err(e) = spawned {
+                            tracing::error!(
+                                error = %e,
+                                "failed to spawn ffmpeg orphan reaper; child will be \
+                                 killed by spawner teardown and reaped by init"
+                            );
+                        }
+                    }
+                    // Detach readers: joining them could block forever while
+                    // the unconfirmed child still owns the pipe write ends.
+                    instance.stderr_reader.take();
+                    instance.progress_reader.take();
+                }
             }
-            instance.child = None;
-            // D9: no reader left behind on drop either.
-            Self::reap_reader(instance);
             instance.stderr_ring = None;
         }
         instances.clear();
+        // Stop the spawner last: every child was forked on that thread, so its
+        // exit is the process-level PDEATHSIG backstop for anything unconfirmed
+        // above. No child may keep a device after this point.
+        self.spawner
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 }
 
@@ -1489,6 +1675,56 @@ mod tests {
             .expect("prepared instance can still be cleaned");
     }
 
+    /// Reader-thread creation failure must kill and reap the already-spawned
+    /// child (and join an already-started stderr reader) before returning.
+    /// Fault is per-instance; the child writes its pid so an orphan is visible.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ffmpeg_rt_01_reader_spawn_failure_reaps_child() {
+        let pidfile = std::env::temp_dir().join(format!(
+            "vbmf-w2-reader-failure-{}-{}.pid",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let script = std::env::temp_dir().join(format!(
+            "vbmf-w2-reader-failure-{}-{}.sh",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 1000\n",
+                pidfile.display()
+            ),
+        )
+        .expect("write fake ffmpeg");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake ffmpeg");
+
+        let backend = FFmpegBackend::with_reader_spawn_failure(&script, &[]);
+        let handle = backend.instantiate(&PipelinePlan::self_test()).unwrap();
+        let err = backend.start(&handle).expect_err("injected reader failure");
+        assert!(
+            err.to_string().contains("injected reader spawn failure"),
+            "unexpected error: {err}"
+        );
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .expect("child pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "reader spawn failure leaked child pid {pid}"
+        );
+        assert!(backend.running_child_pid(&handle).is_none());
+        backend.stop(&handle).expect("prepared instance cleanable");
+        let _ = std::fs::remove_file(pidfile);
+        let _ = std::fs::remove_file(script);
+    }
+
     #[test]
     fn ffmpeg_rt_01_nonzero_exit_becomes_canonical_error_once() {
         let backend = FFmpegBackend::with_test_command("/bin/false", &[]);
@@ -1652,6 +1888,35 @@ mod tests {
         };
         #[cfg(target_os = "linux")]
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    /// Process-level backstop: when the spawner thread (the PDEATHSIG parent)
+    /// exits, the child is SIGKILLed by the kernel even without `terminate()`.
+    /// Agent SIGKILL/OOM/abort kills every thread, so this is the same path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ffmpeg_child_dies_when_spawner_thread_exits() {
+        let spawner = ProcessSpawner::new().expect("spawner thread");
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("1000")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawner.spawn(cmd).expect("spawn via long-lived thread");
+        let pid = child.id();
+        drop(spawner);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait().expect("try_wait") {
+                Some(_) => break,
+                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                None => panic!("child pid {pid} survived its PDEATHSIG parent thread"),
+            }
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "child pid {pid} must be reaped by the parent, not left as a zombie"
+        );
     }
 
     #[test]
