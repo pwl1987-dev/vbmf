@@ -184,9 +184,19 @@ export class AgentControlClient {
     if (!res.ok) {
       throw new AgentTransportFailure("http-status", `${method} HTTP ${res.status}`);
     }
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (err) {
+      // Headers arrived but the body stalled/reset (AbortSignal.timeout fires
+      // during the body read). This is a transport/dependency failure, not a
+      // malformed JSON contract violation.
+      const reason = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      throw new AgentTransportFailure("network", `${method} response body read failed (${reason})`);
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await res.text());
+      parsed = JSON.parse(text);
     } catch (err) {
       throw new AgentTransportFailure(
         "malformed-body",

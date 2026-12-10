@@ -1,5 +1,5 @@
 import type * as React from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getRuntime } from "../api/client.ts";
 import { POLL_INTERVAL_MS, shouldSkipPoll } from "../api/poll.ts";
 import type { RuntimeSnapshot } from "../api/schemas.ts";
@@ -12,16 +12,25 @@ type State =
 export function RuntimePage(): React.JSX.Element {
   const [state, setState] = useState<State>({ kind: "loading" });
   const [selectedSession, setSelectedSession] = useState<string | null>(null);
+  const inflight = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
     async function tick(): Promise<void> {
-      const res = await getRuntime();
-      if (cancelled) return;
-      if (res.kind === "ok") {
-        setState({ kind: "ok", snapshot: res.body, error: null, fetchedAt: Date.now() });
-      } else {
-        setState({ kind: "ok", snapshot: null, error: res.envelope.error.message, fetchedAt: Date.now() });
+      // Slow query (>5s) must not overlap with the next tick: an older response
+      // completing later would overwrite a newer snapshot and look fresh.
+      if (inflight.current) return;
+      inflight.current = true;
+      try {
+        const res = await getRuntime();
+        if (cancelled) return;
+        if (res.kind === "ok") {
+          setState({ kind: "ok", snapshot: res.body, error: null, fetchedAt: Date.now() });
+        } else {
+          setState({ kind: "ok", snapshot: null, error: res.envelope.error.message, fetchedAt: Date.now() });
+        }
+      } finally {
+        inflight.current = false;
       }
     }
     void tick();

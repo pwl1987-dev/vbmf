@@ -17,6 +17,7 @@ const h = vi.hoisted(() => {
   const stopCalls: string[] = [];
   const alarms: unknown[] = [];
   let runtime: unknown = null;
+  let commandResult: unknown = null;
   let commandSteps = 0;
   let calls = 0;
   return {
@@ -26,8 +27,10 @@ const h = vi.hoisted(() => {
     alarms,
     setRuntime(r: unknown): void { runtime = r; },
     get runtime() { return runtime; },
+    setCommandResult(r: unknown): void { commandResult = r; },
     setCommandSteps(n: number): void { commandSteps = n; calls = 0; },
     nextCommand(id: string): unknown {
+      if (commandResult !== null) return commandResult;
       calls += 1;
       const state = calls <= commandSteps ? "pending" : "completed";
       return {
@@ -44,6 +47,7 @@ const h = vi.hoisted(() => {
       stopCalls.length = 0;
       alarms.length = 0;
       runtime = null;
+      commandResult = null;
       commandSteps = 0;
       calls = 0;
     },
@@ -95,7 +99,7 @@ import { DashboardPage } from "../src/pages/DashboardPage.tsx";
 const DEV1 = "4fa33dcb-5f76-5f76-aea8-330df7ada03e";
 const DEV2 = "6ede00d0-baf4-573f-a0dd-4a503bf7f766";
 
-function snapshot(running: boolean): RuntimeSnapshot {
+function snapshot(running: boolean, outputs: string[] = running ? ["hls"] : []): RuntimeSnapshot {
   return {
     devices: [
       { id: DEV1, model: "DeckLink SDI" },
@@ -107,11 +111,11 @@ function snapshot(running: boolean): RuntimeSnapshot {
     ],
     resources: running ? [{ id: "r1", device_id: DEV1, state: "allocated" }] : [],
     sessions: running
-      ? [{ id: "sess-1", state: "running", phase: "running", outputs: [], inputs: [{ id: DEV1, handle: 1 }] }]
+      ? [{ id: "sess-1", state: "running", phase: "running", outputs, inputs: [{ id: DEV1, handle: 1 }] }]
       : [],
     capabilities: [],
     program_switch: running ? { session_id: "sess-1", observed_active: DEV1 } : null,
-    generated_at_ms: 1788684974022,
+    generated_at_ms: Date.now(),
     observation_revision: 11,
     observation_lineage: "25ffdcea-5305-47e7-bc12-01d1772eb624",
   } as unknown as RuntimeSnapshot;
@@ -221,5 +225,49 @@ describe("DashboardPage (WCO-01B 01-dashboard)", () => {
     expect(h.stopCalls).toEqual(["sess-1"]);
     // mock runtime 仍报 running（desired=Stopped）→ 必须诚实提示 divergence
     expect(container.textContent).toContain("DIVERGENT");
+  });
+
+  it("analysis-only 会话（无 HLS 输出）不显示 ON AIR / 不实例化 hls.js", async () => {
+    h.setRuntime(snapshot(true, []));
+    render();
+    await settle();
+    expect(container.textContent).not.toContain("● ON AIR");
+    expect(container.textContent).toContain("纯分析（无 HLS 输出）");
+    expect(h.instances.length).toBe(0);
+  });
+
+  it("runtime 拉取失败后不再把旧 snapshot 显示为 live", async () => {
+    h.setRuntime(snapshot(true));
+    render();
+    await settle();
+    expect(container.textContent).toContain("ON AIR");
+    h.setRuntime(null); // mock getRuntime -> 503
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5200);
+    });
+    expect(container.textContent).not.toContain("● ON AIR");
+    expect(container.textContent).toContain("状态不可用");
+    expect(container.textContent).toContain("agent down");
+  });
+
+  it("命令终态 failed 必须显示 classification/detail（不当作中性轮询）", async () => {
+    h.setRuntime(snapshot(false));
+    h.setCommandResult({
+      command_id: "cmd-start-1",
+      state: "failed",
+      classification: "permanent",
+      detail: "device busy",
+      kind: "start_session",
+      created_at: "2026-11-27T00:00:00.000Z",
+      terminal_at: "2026-11-27T00:00:01.000Z",
+    });
+    render();
+    await settle();
+    await act(async () => {
+      btn("▶ 启动 HLS 监看").click();
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(container.textContent).toContain("device busy");
+    expect(container.textContent).toContain("permanent");
   });
 });

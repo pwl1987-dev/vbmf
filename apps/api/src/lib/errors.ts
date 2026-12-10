@@ -95,3 +95,8 @@ export function dependencyUnavailable(message: string): ApiError {
 export function internalError(message: string): ApiError {
   return new ApiError("INTERNAL_ERROR", 500, message, false);
 }
+
+/** §5 COMMAND_FAILED：命令已进入终态 failed，非重试语义。 */
+export function commandFailed(message: string, details?: Record<string, unknown>): ApiError {
+  return new ApiError("COMMAND_FAILED", 500, message, false, details);
+}

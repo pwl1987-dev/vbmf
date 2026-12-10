@@ -7,7 +7,7 @@
  * - 数据只来自 /api/v1/runtime；Used By = sessions[].inputs[] 真引用（id8·state）。
  */
 import type * as React from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getRuntime } from "../api/client.ts";
 import { POLL_INTERVAL_MS, shouldSkipPoll } from "../api/poll.ts";
 import type { RuntimeSnapshot } from "../api/schemas.ts";
@@ -30,14 +30,22 @@ export function SourcesPage(): React.JSX.Element {
   const [runtime, setRuntime] = useState<RuntimeSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>("local");
+  const inflight = useRef(false);
 
   const refresh = useCallback(async (): Promise<void> => {
-    const rt = await getRuntime();
-    if (rt.kind === "ok") {
-      setRuntime(rt.body);
-      setError(null);
-    } else {
-      setError(rt.envelope.error.code + ": " + rt.envelope.error.message);
+    // Prevent 5s ticks from overlapping a slow query (older response overwrite).
+    if (inflight.current) return;
+    inflight.current = true;
+    try {
+      const rt = await getRuntime();
+      if (rt.kind === "ok") {
+        setRuntime(rt.body);
+        setError(null);
+      } else {
+        setError(rt.envelope.error.code + ": " + rt.envelope.error.message);
+      }
+    } finally {
+      inflight.current = false;
     }
   }, []);
 

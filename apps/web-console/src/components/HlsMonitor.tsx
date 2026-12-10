@@ -27,7 +27,13 @@ interface HlsLike {
 type HlsCtor = { isSupported(): boolean; new (cfg?: { liveDurationInfinity?: boolean }): HlsLike };
 const Hls = HlsModule as unknown as HlsCtor;
 
-export function HlsMonitor({ playing }: { playing: boolean }): React.JSX.Element {
+export function HlsMonitor({
+  playing,
+  onFatalError,
+}: {
+  playing: boolean;
+  onFatalError?: (message: string) => void;
+}): React.JSX.Element {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -36,19 +42,31 @@ export function HlsMonitor({ playing }: { playing: boolean }): React.JSX.Element
       return;
     }
     const video = videoRef.current;
-    if (video === null || !Hls.isSupported()) return;
+    const fail = (message: string): void => {
+      setError(message);
+      onFatalError?.(message);
+    };
+    if (video === null) {
+      fail("HLS 播放器未挂载");
+      return;
+    }
+    if (!Hls.isSupported()) {
+      // 不再静默返回裸黑屏：不支持的浏览器必须显式告警（父层同时降级 ON AIR）。
+      fail("当前浏览器不支持 HLS 播放");
+      return;
+    }
     const hls = new Hls({ liveDurationInfinity: true });
     // 静默黑屏根因：hls.js 播放失败默认不抛不报。订阅 ERROR（hls.js Events.ERROR
     // 常量值 = "hlsError"），fatal 即显式呈现，绝不再用黑屏假装在播。
     hls.on("hlsError", (_event, data) => {
       if (data.fatal === true) {
-        setError(`HLS 播放失败：${data.type ?? "unknown"} / ${data.details ?? "fatal"}`);
+        fail(`HLS 播放失败：${data.type ?? "unknown"} / ${data.details ?? "fatal"}`);
       }
     });
     hls.loadSource(HLS_PLAYLIST_PATH);
     hls.attachMedia(video);
     return () => hls.destroy();
-  }, [playing]);
+  }, [playing, onFatalError]);
   if (!playing) {
     return <div className="dash-player dash-player-idle">▢</div>;
   }

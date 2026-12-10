@@ -24,7 +24,7 @@ import {
   type TerminalState,
 } from "./verdictMapper.ts";
 import { AgentTransportFailure, type AgentControlClient } from "../agent/agentControlClient.ts";
-import { ApiError, errorEnvelope, internalError } from "../lib/errors.ts";
+import { ApiError, commandFailed, errorEnvelope, internalError } from "../lib/errors.ts";
 
 export { UnrecognizedVerdictError } from "./verdictMapper.ts";
 
@@ -187,6 +187,36 @@ export class CommandService implements CommandPlane {
       return { status: mapping.responseStatus, body };
     } catch (err) {
       if (err instanceof AgentTransportFailure) {
+        // Deterministic rejection / indeterminate execution must NOT be
+        // persisted as retryable timeout: a blind retry with a new key could
+        // duplicate a start. Only network/http-status are dependency failures.
+        if (
+          err.causeKind === "rpc-error" ||
+          err.causeKind === "malformed-body" ||
+          err.causeKind === "invalid-result"
+        ) {
+          const rejected = err.causeKind === "rpc-error";
+          const classification = rejected ? "permanent" : "unknown";
+          const message = rejected
+            ? "media agent rejected the command (JSON-RPC error)"
+            : "media agent result is indeterminate; command state is unknown";
+          const body = errorEnvelope(
+            commandFailed(message, { cause: err.causeKind }),
+          );
+          const applied = await this.finalize(commandId, {
+            state: "failed",
+            classification,
+            detail: err.detail.slice(0, 500),
+            verdict: null,
+            responseStatus: 500,
+            responseBody: body,
+            principal: input.principal,
+            role: input.role,
+            action: input.action,
+          });
+          if (!applied) return this.currentOperation(commandId);
+          return { status: 500, body };
+        }
         // F1/F2：依赖失败 → timeout(retryable) 终态；503 响应被持久化供重放。
         const tr = timeoutResponse();
         const applied = await this.finalize(commandId, {

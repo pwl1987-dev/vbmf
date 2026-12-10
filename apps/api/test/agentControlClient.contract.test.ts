@@ -135,6 +135,38 @@ test("dependency timeout → network cause（query 预算内 mock 延迟被 abor
   }
 });
 
+test("body read stall after headers → network cause (not malformed-body)", async () => {
+  // Headers arrive, then the body stalls past the query budget. The abort
+  // fires during res.text(), which must be classified as a dependency/network
+  // failure (503 retryable), not a JSON contract violation (500 non-retryable).
+  const server = http.createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"jsonrpc":"2.0",');
+      // no end(): body read is aborted by the client timeout
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const client = new AgentControlClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      queryTimeoutMs: 100,
+    });
+    await assert.rejects(
+      () => client.runtimeQuery(),
+      (err: unknown) =>
+        err instanceof AgentTransportFailure &&
+        err.causeKind === "network" &&
+        err.detail.includes("body read"),
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test("HTTP non-2xx（agent 诚实 503 unconfigured）→ http-status cause", async () => {
   const mock = await startMock(() => ({
     status: 503,

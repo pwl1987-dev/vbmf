@@ -30,6 +30,9 @@ function genIdempotencyKey(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+/** A snapshot older than this is not shown as live (poll cadence is 5s). */
+const RUNTIME_STALE_MS = 15_000;
+
 interface CmdState {
   command: CommandOperationBody | null;
   polling: boolean;
@@ -41,7 +44,9 @@ export function DashboardPage(): React.JSX.Element {
   const [alarms, setAlarms] = useState<AlarmItem[]>([]);
   // 2026-12-10 复核（告警假清零）：alarms 拉取失败绝不能被当成「0 事故」。
   const [alarmError, setAlarmError] = useState<string | null>(null);
+  const [alarmLoaded, setAlarmLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [monitorError, setMonitorError] = useState<string | null>(null);
   const refreshInflight = useRef(false);
   const [four, dispatchFour] = useReducer(reduceFourState, initialFourState());
   const [cmd, setCmd] = useState<CmdState>({ command: null, polling: false, error: null });
@@ -56,19 +61,30 @@ export function DashboardPage(): React.JSX.Element {
     try {
       const [rt, al] = await Promise.all([getRuntime(), getAlarms({ active: true, limit: 10 })]);
       if (rt.kind === "ok") {
-        setRuntime(rt.body);
-        const running = rt.body.sessions.find((s) => s.state === "running")?.id ?? null;
-        dispatchFour({ kind: "OBSERVE", runtime: rt.body, sessionId: journeySidRef.current ?? running });
-        setError(null);
+        const age = Date.now() - rt.body.generated_at_ms;
+        const stale = !Number.isFinite(age) || age > RUNTIME_STALE_MS;
+        if (stale) {
+          // 旧 snapshot 不得冒充 live：清空运行态，ON AIR/绿点/HLS 全部降级。
+          setRuntime(null);
+          setError(`runtime snapshot stale (${Math.max(0, Math.round(age / 1000))}s old)`);
+        } else {
+          setRuntime(rt.body);
+          const running = rt.body.sessions.find((s) => s.state === "running")?.id ?? null;
+          dispatchFour({ kind: "OBSERVE", runtime: rt.body, sessionId: journeySidRef.current ?? running });
+          setError(null);
+        }
       } else {
+        setRuntime(null);
         setError(`${rt.envelope.error.code}: ${rt.envelope.error.message}`);
       }
       if (al.kind === "ok") {
         setAlarms(al.body.alarms);
         setAlarmError(null);
+        setAlarmLoaded(true);
       } else {
         // 失败即未知，禁止继续显示旧的 0/绿色（false all-clear）。
         setAlarmError(`${al.envelope.error.code}: ${al.envelope.error.message}`);
+        setAlarmLoaded(false);
       }
     } finally {
       refreshInflight.current = false;
@@ -86,6 +102,15 @@ export function DashboardPage(): React.JSX.Element {
   }, [refresh]);
 
   const runningSession = runtime?.sessions.find((s) => s.state === "running") ?? null;
+  const hasHlsOutput = runningSession?.outputs.includes("hls") ?? false;
+  // ON AIR / green dot require a running session with a materialized HLS output
+  // and no fatal monitor error. A running appsink session is analysis-only.
+  const live = runningSession !== null && hasHlsOutput && monitorError === null;
+
+  useEffect(() => {
+    // A different session (or no session) invalidates the previous monitor error.
+    setMonitorError(null);
+  }, [runningSession?.id]);
 
   function deviceName(id: string | null): string {
     if (runtime === null || id === null) return "—";
@@ -120,8 +145,15 @@ export function DashboardPage(): React.JSX.Element {
         return;
       }
       dispatchFour({ kind: "EXECUTING", state: res.body.state });
-      setCmd({ command: res.body, polling: res.body.state === "pending", error: null });
-      if (res.body.state !== "pending") return;
+      const terminal = res.body.state !== "pending";
+      // HTTP 200 + state failed/rejected/timeout is a real command failure;
+      // the old code cleared the error and rendered it as a neutral poll.
+      const failure =
+        terminal && res.body.state !== "completed"
+          ? `command ${res.body.state}${res.body.classification !== undefined ? ` (${res.body.classification})` : ""}: ${res.body.detail ?? "no detail"}`
+          : null;
+      setCmd({ command: res.body, polling: !terminal, error: failure });
+      if (terminal) return;
       await new Promise((r) => setTimeout(r, 500));
     }
     setCmd((prev) => ({ ...prev, polling: false, error: t("sessions.poll_timeout") }));
@@ -166,15 +198,37 @@ export function DashboardPage(): React.JSX.Element {
   return (
     <div className="dash">
       <div className="dash-statebar">
-        <StateItem dot={runningSession !== null ? "green" : "gray"} label={t("dash.pgm")} value={runningSession !== null ? runningSession.state : t("dash.no_session")} />
+        <StateItem
+          dot={live ? "green" : "gray"}
+          label={t("dash.pgm")}
+          value={
+            runtime === null && error !== null
+              ? t("dash.stale")
+              : runningSession === null
+                ? t("dash.no_session")
+                : !hasHlsOutput
+                  ? t("dash.analysis_only")
+                  : monitorError !== null
+                    ? t("dash.monitor_error")
+                    : runningSession.state
+          }
+        />
         <StateItem dot="gray" label={t("dash.backup")} value={t("dash.na")} />
         <StateItem dot="gray" label={t("dash.srs")} value={t("dash.na")} />
         <StateItem dot="gray" label={t("dash.rec")} value={t("dash.na")} />
         <StateItem dot="gray" label={t("dash.clock")} value={t("dash.na")} />
         <StateItem
-          dot={alarmError !== null ? "gray" : alarms.length > 0 ? "yellow" : "green"}
+          dot={alarmError !== null || !alarmLoaded ? "gray" : alarms.length > 0 ? "yellow" : "green"}
           label={t("dash.incidents")}
-          value={alarmError !== null ? t("dash.na") : alarms.length >= 10 ? "10+" : String(alarms.length)}
+          value={
+            alarmError !== null
+              ? t("dash.na")
+              : !alarmLoaded
+                ? "—"
+                : alarms.length >= 10
+                  ? "10+"
+                  : String(alarms.length)
+          }
         />
       </div>
 
@@ -182,9 +236,17 @@ export function DashboardPage(): React.JSX.Element {
         <section className="dash-panel dash-now">
           <h3>{t("dash.now")}</h3>
           <div className="dash-video">
-            <HlsMonitor playing={runningSession !== null} />
-            {runningSession !== null ? <span className="dash-badge">{t("dash.onair")}</span> : null}
-            {runningSession !== null ? <span className="dash-vlabel">{deviceName(pgmDeviceId)}</span> : null}
+            <HlsMonitor
+              playing={runningSession !== null && hasHlsOutput}
+              onFatalError={setMonitorError}
+            />
+            {live ? <span className="dash-badge">{t("dash.onair")}</span> : null}
+            {runningSession !== null && !hasHlsOutput ? (
+              <span className="dash-vlabel">{t("dash.analysis_only")}</span>
+            ) : null}
+            {runningSession !== null && hasHlsOutput ? (
+              <span className="dash-vlabel">{deviceName(pgmDeviceId)}</span>
+            ) : null}
           </div>
           <p className="dash-dim">{describeFourState(four)}</p>
         </section>

@@ -38,6 +38,8 @@ class MockAgent {
   verdict: unknown = { command_id: "x", status: { status: "executed" }, kind: "start_session" };
   delayMs = 0;
   fail = false;
+  /** W1 audit: return a JSON-RPC error envelope (deterministic rejection). */
+  rpcError = false;
   readonly client: AgentControlClient;
 
   constructor() {
@@ -53,6 +55,16 @@ class MockAgent {
         }
         await new Promise((r) => setTimeout(r, this.delayMs));
         if (this.fail) throw new AgentTransportFailure("network", "mock injected failure");
+        if (this.rpcError) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: { code: -32602, message: "invalid params" },
+              id: 1,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
         return new Response(JSON.stringify({ jsonrpc: "2.0", result: this.verdict, id: 1 }), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -146,6 +158,33 @@ dbTest("F1: agent 停机 → 首提交 503 retryable + PG terminal timeout(retry
     assert.equal(audit.role, "operator");
     assert.equal(audit.action, "session.start");
     assert.equal(audit.decision, "allowed");
+  } finally {
+    await handle.app.close();
+    await handle.pool!.end();
+  }
+});
+
+dbTest("F4b: agent JSON-RPC error → failed(permanent) 500 non-retryable + no replay dispatch", async () => {
+  const mock = new MockAgent();
+  mock.rpcError = true;
+  const { handle, operator } = await appWith(mock);
+  try {
+    const payload = { intent: startIntent() };
+    const r = await post(handle, "cp01b-f4b-key", payload, asOperator(operator));
+    assert.equal(r.statusCode, 500);
+    const err = (r.json() as unknown as { error: Record<string, unknown> }).error;
+    assert.equal(err.code, "COMMAND_FAILED");
+    assert.equal(err.retryable, false, "deterministic rejection is not retryable");
+    const cid = uuidV5("cp01b-f4b-key");
+    const [row] = await handle.db!.select().from(commands).where(eq(commands.commandId, cid));
+    assert.ok(row !== undefined);
+    assert.equal(row.state, "failed");
+    assert.equal(row.classification, "permanent");
+    assert.equal(mock.dispatches.length, 1);
+    const r2 = await post(handle, "cp01b-f4b-key", payload, asOperator(operator));
+    assert.equal(r2.statusCode, 500, "replay returns the same persisted failure");
+    assert.deepEqual(r2.json(), r.json());
+    assert.equal(mock.dispatches.length, 1, "replay never re-dispatches");
   } finally {
     await handle.app.close();
     await handle.pool!.end();

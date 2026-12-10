@@ -91,7 +91,14 @@ export class BetterAuthAuthenticator implements Authenticator {
   }
 
   async verifyApiKey(key: string): Promise<VerifyResult> {
-    const res = (await this.auth.api.verifyApiKey({ body: { key } })) as VerifyApiKeyResponse;
+    let res: VerifyApiKeyResponse;
+    try {
+      res = (await this.auth.api.verifyApiKey({ body: { key } })) as VerifyApiKeyResponse;
+    } catch (err) {
+      // verifyApiKey itself reads the api_keys table; a DB outage/pool timeout
+      // here is an auth-backend dependency failure (503), not a 500 code bug.
+      throw new AuthBackendUnavailableError((err as Error).message);
+    }
     if (!res.valid || res.key === null) {
       return { ok: false, reason: mapFailureReason(res.error?.code) };
     }
