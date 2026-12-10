@@ -561,7 +561,7 @@ impl FFmpegBackend {
     /// The thread exits at EOF (child exit closes the write end).
     fn spawn_stderr_reader(
         pipe: std::process::ChildStderr,
-    ) -> (Arc<Mutex<StderrRing>>, std::thread::JoinHandle<()>) {
+    ) -> std::io::Result<(Arc<Mutex<StderrRing>>, std::thread::JoinHandle<()>)> {
         let ring = Arc::new(Mutex::new(StderrRing::default()));
         let sink = Arc::clone(&ring);
         let reader = std::thread::Builder::new()
@@ -581,9 +581,8 @@ impl FFmpegBackend {
                         }
                     }
                 }
-            })
-            .expect("spawn ffmpeg stderr reader");
-        (ring, reader)
+            })?;
+        Ok((ring, reader))
     }
 
     /// P1-5c: independent stdout reader for `-progress pipe:1` key/value
@@ -591,7 +590,7 @@ impl FFmpegBackend {
     fn spawn_progress_reader(
         pipe: std::process::ChildStdout,
         frames: Arc<AtomicU64>,
-    ) -> std::thread::JoinHandle<()> {
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("ffmpeg-progress-reader".into())
             .spawn(move || {
@@ -603,7 +602,6 @@ impl FFmpegBackend {
                     }
                 }
             })
-            .expect("spawn ffmpeg progress reader")
     }
 
     /// D9 reaping order: the child is terminated and reaped FIRST, then the
@@ -635,6 +633,28 @@ impl FFmpegBackend {
         cmd.stdout(Stdio::piped());
         // New child generation: frame counters restart from zero.
         frame_progress.store(0, Ordering::SeqCst);
+        // Linux: bind the child's lifetime to this process. systemd
+        // KillMode=control-group covers the deployed unit, but manual runs,
+        // SIGKILL/OOM/abort and start-limit failures would otherwise leave an
+        // ffmpeg child holding the DeckLink/RTMP/HLS target.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: pre_exec runs post-fork/pre-exec; only async-signal-safe
+            // syscalls are used (prctl/getppid/_exit).
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // Close the fork/prctl race: parent may already be gone.
+                    if libc::getppid() == 1 {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd.spawn().map_err(|e| {
             PipelineError::StartFailed(format!(
                 "ffmpeg spawn failed (binary={}): {e}",
@@ -642,14 +662,38 @@ impl FFmpegBackend {
             ))
         })?;
         let reader_parts = if network_listener {
-            child.stderr.take().map(Self::spawn_stderr_reader)
+            match child.stderr.take() {
+                Some(pipe) => match Self::spawn_stderr_reader(pipe) {
+                    Ok(parts) => Some(parts),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(PipelineError::StartFailed(format!(
+                            "ffmpeg stderr reader spawn failed: {e}"
+                        )));
+                    }
+                },
+                None => None,
+            }
         } else {
             None
         };
-        let progress_reader = child
-            .stdout
-            .take()
-            .map(|pipe| Self::spawn_progress_reader(pipe, frame_progress.clone()));
+        let progress_reader = match child.stdout.take() {
+            Some(pipe) => match Self::spawn_progress_reader(pipe, frame_progress.clone()) {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some((_, join)) = reader_parts {
+                        let _ = join.join();
+                    }
+                    return Err(PipelineError::StartFailed(format!(
+                        "ffmpeg progress reader spawn failed: {e}"
+                    )));
+                }
+            },
+            None => None,
+        };
         Ok((child, reader_parts, progress_reader))
     }
 
@@ -784,18 +828,21 @@ impl crate::contracts::backend::BackendProcessInspector for FFmpegBackend {
 
 impl Drop for FFmpegBackend {
     fn drop(&mut self) {
-        if let Ok(instances) = self.instances.get_mut() {
-            for instance in instances.values_mut() {
-                if let Some(child) = instance.child.as_mut() {
-                    let _ = Self::terminate(child);
-                }
-                instance.child = None;
-                // D9: no reader left behind on drop either.
-                Self::reap_reader(instance);
-                instance.stderr_ring = None;
+        // Poison-tolerant: a panic elsewhere must not skip child termination.
+        let instances = self
+            .instances
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for instance in instances.values_mut() {
+            if let Some(child) = instance.child.as_mut() {
+                let _ = Self::terminate(child);
             }
-            instances.clear();
+            instance.child = None;
+            // D9: no reader left behind on drop either.
+            Self::reap_reader(instance);
+            instance.stderr_ring = None;
         }
+        instances.clear();
     }
 }
 
