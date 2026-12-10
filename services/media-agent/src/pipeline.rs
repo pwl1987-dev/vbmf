@@ -391,6 +391,13 @@ pub struct PipelineHealth {
     /// 累计接获的 GStreamer Bus 事件数 (P1-4: 证明 Bus watch→channel→poll_bus 链路真实生效;
     /// 运维可据此判断事件率, Supervisor 不依赖此计数做决策).
     pub bus_event_count: u64,
+    /// P1-6: 本管线 Bus channel 溢出丢弃数（进程全局计数仍保留；per-pipeline
+    /// 便于 3am 归因“哪一路在丢”，多会话时不互相淹没）。
+    #[serde(default)]
+    pub dropped_bus_events: u64,
+    /// P1-6: 本管线 ClockLost 次数（degraded 证据；进程全局计数仍保留）。
+    #[serde(default)]
+    pub clock_lost_events: u64,
 }
 
 impl PipelineHealth {
@@ -509,6 +516,8 @@ impl Default for PipelineHealth {
             started_at: None,
             playing: false,
             bus_event_count: 0,
+            dropped_bus_events: 0,
+            clock_lost_events: 0,
         }
     }
 }

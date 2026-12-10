@@ -322,12 +322,27 @@ pub(crate) fn health_snapshot_json(
     let st = *agent_state.lock().unwrap();
     let active = crate::pipeline_events::HEALTH_ARCS.lock().unwrap().len();
     let dropped = crate::pipeline::dropped_bus_events();
+    // P1-6: per-pipeline observability (drop/clock-lost attribution). Additive
+    // wire field; process-wide counters above stay for compatibility.
+    let pipelines: Vec<serde_json::Value> = crate::pipeline_events::per_pipeline_health()
+        .into_iter()
+        .map(|(handle, health)| {
+            serde_json::json!({
+                "handle": handle.0,
+                "dropped_bus_events": health.dropped_bus_events,
+                "clock_lost_events": health.clock_lost_events,
+                "video_frame_count": health.video_frame_count,
+                "audio_frame_count": health.audio_frame_count,
+            })
+        })
+        .collect();
     serde_json::json!({
         "state": st,
         "devices": device_count,
         "active_pipelines": active,
         "dropped_bus_events": dropped,
         "clock_lost_events": crate::pipeline::clock_lost_events(),
+        "pipelines": pipelines,
     })
 }
 
@@ -945,6 +960,10 @@ mod tests {
         assert!(v.get("active_pipelines").is_some());
         assert!(v.get("dropped_bus_events").is_some());
         assert!(v.get("clock_lost_events").is_some());
+        assert!(
+            v.get("pipelines").is_some_and(|p| p.is_array()),
+            "P1-6: per-pipeline health snapshot present"
+        );
 
         // 200 boundary (全路径, 无 mgr 依赖)。
         let (code, body) = route("GET", "/api/v1/idempotency/boundary", &[], &ctx);

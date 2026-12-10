@@ -720,6 +720,8 @@ pub(crate) fn fold_bus_events_into_health(
             PipelineBusEventKind::ClockLost => {
                 crate::pipeline::CLOCK_LOST_EVENTS
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // P1-6: per-pipeline 降级证据（/health 按 handle 归因）。
+                g.clock_lost_events = g.clock_lost_events.saturating_add(1);
                 tracing::warn!(
                     handle = %handle.0,
                     severity = ?e.severity,
@@ -1526,6 +1528,7 @@ mod rh_bus_02_tests {
         );
         assert_eq!(h.acceptance.c_pipeline_errors, 0);
         assert_eq!(h.acceptance.c_unexpected_eos, 0);
+        assert_eq!(h.clock_lost_events, 2, "per-pipeline 降级计数 (P1-6)");
         assert!(union_decision_devices(&[], &[]).is_empty(), "零重启候选");
     }
 

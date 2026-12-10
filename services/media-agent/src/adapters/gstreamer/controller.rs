@@ -177,6 +177,7 @@ pub(crate) fn deliver_bus_event(
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(evt)) => {
             DROPPED_BUS_EVENTS.fetch_add(1, Ordering::SeqCst);
+            crate::pipeline_events::note_dropped_bus_event(&h);
             let fatal = matches!(
                 evt.kind,
                 PipelineBusEventKind::Error | PipelineBusEventKind::Eos
