@@ -36,7 +36,7 @@ pub(crate) fn build_process_backend_with_manifest(
 ) -> Result<
     (
         crate::contracts::backend::BackendWithInspector,
-        std::sync::Arc<ffmpeg::FrameProgressRegistry>,
+        std::sync::Arc<crate::frame_progress::FrameProgressRegistry>,
     ),
     String,
 > {
@@ -57,7 +57,7 @@ pub(crate) fn build_process_backend_with_manifest(
 #[cfg(feature = "ffmpeg-backend")]
 pub(crate) fn build_process_backend() -> (
     crate::contracts::backend::BackendWithInspector,
-    std::sync::Arc<ffmpeg::FrameProgressRegistry>,
+    std::sync::Arc<crate::frame_progress::FrameProgressRegistry>,
 ) {
     let concrete = std::sync::Arc::new(ffmpeg::FFmpegBackend::new());
     let progress = concrete.frame_progress();

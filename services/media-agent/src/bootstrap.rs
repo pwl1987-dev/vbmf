@@ -170,7 +170,7 @@ pub struct FfmpegSessionComposition {
         Arc<std::collections::HashMap<uuid::Uuid, crate::resolver::BindingAuthorization>>,
     /// P1-5c: per-pipeline FFmpeg `frame=` progress (SignalVerified evidence
     /// for sessions without a local output artifact).
-    pub frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
+    pub frame_progress: Arc<crate::frame_progress::FrameProgressRegistry>,
 }
 
 /// RF-SRC-RTMP-02 closure: startup composition mode (frozen D10/D11).
@@ -321,7 +321,7 @@ pub struct FfmpegNetworkComposition {
     /// 由 agent_health reducer 消费；不得再加第二消费者）。
     pub event_intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
     /// P1-5c: per-pipeline FFmpeg `frame=` progress (SignalVerified evidence).
-    pub frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
+    pub frame_progress: Arc<crate::frame_progress::FrameProgressRegistry>,
 }
 
 /// Build the production network-only composition from configuration.

@@ -8,6 +8,7 @@
 
 use crate::contracts::backend::MediaBackend;
 use crate::contracts::provider::DiscoveredDevice;
+use crate::frame_progress::FrameProgressRegistry;
 use crate::pipeline::{
     OutputKind, OutputPlan, PipelineError, PipelineHandle, PipelinePlan, SourceBindingClass,
     SourcePlan, NEXT_PIPELINE_ID,
@@ -117,50 +118,6 @@ fn classify_network_exit(status: &ExitStatus, ring: &StderrRing) -> NetworkExitC
         return NetworkExitClass::BindFailure;
     }
     NetworkExitClass::UnknownExit
-}
-
-/// P1-5c: per-pipeline FFmpeg progress (`-progress pipe:1`, `frame=` key of the
-/// current child generation). Sessions whose output has no local artifact
-/// (RTMP) use this as their SignalVerified evidence, mirroring the HLS
-/// segment probe. The counter is reset to 0 before every spawn so a recovered
-/// generation starts from zero; the probe re-baselines on recovery.
-#[derive(Debug, Default)]
-pub struct FrameProgressRegistry {
-    entries: Mutex<HashMap<PipelineHandle, Arc<AtomicU64>>>,
-}
-
-impl FrameProgressRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn entry(&self, handle: PipelineHandle) -> Arc<AtomicU64> {
-        self.entries
-            .lock()
-            .unwrap()
-            .entry(handle)
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
-            .clone()
-    }
-
-    /// Latest `frame=` value of the current child generation (0 when absent).
-    pub fn frames(&self, handle: &PipelineHandle) -> u64 {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(handle)
-            .map(|counter| counter.load(Ordering::SeqCst))
-            .unwrap_or(0)
-    }
-
-    fn remove(&self, handle: &PipelineHandle) {
-        self.entries.lock().unwrap().remove(handle);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_for_test(&self, handle: PipelineHandle, frames: u64) {
-        self.entry(handle).store(frames, Ordering::SeqCst);
-    }
 }
 
 /// P1-5c: stdout progress reader handle + stderr capture handle + child.

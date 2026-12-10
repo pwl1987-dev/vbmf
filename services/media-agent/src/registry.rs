@@ -159,7 +159,7 @@ impl AdapterRegistry {
     ) -> Result<
         (
             crate::contracts::backend::BackendWithInspector,
-            std::sync::Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
+            std::sync::Arc<crate::frame_progress::FrameProgressRegistry>,
         ),
         String,
     > {
@@ -174,7 +174,7 @@ impl AdapterRegistry {
     pub(crate) fn build_network_process_backend() -> Result<
         (
             crate::contracts::backend::BackendWithInspector,
-            std::sync::Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
+            std::sync::Arc<crate::frame_progress::FrameProgressRegistry>,
         ),
         String,
     > {

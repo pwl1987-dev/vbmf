@@ -198,7 +198,7 @@ pub struct FfmpegSupervisorFactory {
     hls_evidence_dir: Option<String>,
     /// P1-5c: per-pipeline `-progress` frame counters — RTMP/无产物输出的
     /// 会话用它作 SignalVerified 证据。
-    frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
+    frame_progress: Arc<crate::frame_progress::FrameProgressRegistry>,
 }
 
 #[cfg(feature = "ffmpeg-backend")]
@@ -209,7 +209,7 @@ impl FfmpegSupervisorFactory {
         leases: Arc<crate::lease::InMemoryLeaseManager>,
         events: Arc<dyn crate::events::RuntimeEventSink>,
         hls_evidence_dir: Option<String>,
-        frame_progress: Arc<crate::adapters::ffmpeg::FrameProgressRegistry>,
+        frame_progress: Arc<crate::frame_progress::FrameProgressRegistry>,
     ) -> Self {
         Self {
             backend,

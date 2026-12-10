@@ -46,6 +46,8 @@ pub mod event_intake; // A2-8-03-01-B/C: internal 平面唯一 drain 边界 + cu
 pub mod event_projection; // P0.7C-6: Event Projection Foundation (Runtime→Event→Projection 生产边)
 pub mod events; // 0.6D: RuntimeEvent canonical 事件契约 + 归一化映射 + 有界事件日志
 pub mod fixture; // HW-PORT-01 / MEDIA-RT-01 复用的 BMD-SDI-LOOPBACK Fixture (host-specific 证据)
+#[cfg(feature = "ffmpeg-backend")]
+pub mod frame_progress; // P1-5c: vendor-neutral per-pipeline FFmpeg frame-progress registry
 pub mod gates; // A2-0: 真机验收入口族（gates/ 模块族; 入口归 media-agent-gates bin）
 pub mod graph_intent;
 pub mod health;

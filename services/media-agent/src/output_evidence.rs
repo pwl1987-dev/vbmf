@@ -23,8 +23,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::adapters::ffmpeg::FrameProgressRegistry;
 use crate::events::{RuntimeEvent, RuntimeEventSink};
+use crate::frame_progress::FrameProgressRegistry;
 use crate::lease::InMemoryLeaseManager;
 use crate::pipeline::PipelineHandle;
 use crate::recovery_monitor::RecoveryMonitorHandle;
