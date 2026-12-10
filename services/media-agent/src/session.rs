@@ -28,7 +28,7 @@ use crate::device::DeviceInfo;
 use crate::events::{RuntimeEvent, RuntimeEventSink};
 use crate::graph_intent::GraphRuntimeIntent;
 use crate::lease::{DeviceLease, LeaseManager, RuntimeLease};
-use crate::pipeline::{MaterializeMode, PipelineHandle, SourcePlan};
+use crate::pipeline::{MaterializeMode, PipelineError, PipelineHandle, SourcePlan};
 use crate::port::PortRegistry;
 use crate::preflight::{PreflightInputs, PreflightReport};
 use crate::resolver::BindingAuthorization;
@@ -255,6 +255,13 @@ struct SessionInner {
     stop_hooks_ran: bool,
     /// stop 链在途标记：区分“并发 stop”与“上次失败后的显式重试”。
     stop_in_flight: bool,
+    /// Start-rollback fail-closed: handles whose teardown was not confirmed.
+    /// `stop()` retries these on the next call (phase stays Stopping).
+    pending_stop_inputs: Vec<PipelineHandle>,
+    /// Health projection: a `released` event was already emitted. Makes
+    /// stop/close/terminal-failure release accounting idempotent per session
+    /// (the reducer decrements active_sessions on every `released` event).
+    released_emitted: bool,
 }
 
 /// D1 (RH-LC-01): start() CompletedStep 日志 — 每完成一步即追加;
@@ -474,6 +481,8 @@ impl SessionManager {
                 stopped_inputs: Vec::new(),
                 stop_hooks_ran: false,
                 stop_in_flight: false,
+                pending_stop_inputs: Vec::new(),
+                released_emitted: false,
             },
         );
 
@@ -492,11 +501,33 @@ impl SessionManager {
 
         let result = self.create_inner(&session_id, &holder, &intent);
         if let Err(e) = &result {
+            // SessionCreated is emitted after Provisioning; only then must the
+            // failed creation be matched by a released projection. Preflight/
+            // Reserve failures never incremented active_sessions.
+            let released_from = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .map(|i| i.session.phase)
+                .filter(|phase| {
+                    !matches!(
+                        phase,
+                        SessionPhase::Requested | SessionPhase::ProvisioningFailed
+                    )
+                });
             cleanup(self, session_id, holder);
             self.emit(RuntimeEvent::SessionFailed {
                 session_id: session_id.0,
                 reason: format!("create: {e}"),
             });
+            if let Some(from) = released_from {
+                self.emit(RuntimeEvent::SessionStateChanged {
+                    session_id: session_id.0,
+                    from: format!("{from:?}").to_lowercase(),
+                    to: "released".into(),
+                });
+            }
         }
         result.map(|_| session_id)
     }
@@ -778,7 +809,7 @@ impl SessionManager {
             Ok(p) => p,
             Err(e) => {
                 let reason = format!("materialize: {e}");
-                self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
                 return Err(e.into());
             }
         };
@@ -797,7 +828,7 @@ impl SessionManager {
             Some(p) => p,
             None => {
                 let reason = "materialize 产出空计划".to_string();
-                self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
                 return Err(SessionError::InvalidTransition(reason));
             }
         };
@@ -841,7 +872,7 @@ impl SessionManager {
                 }
                 Err(e) => {
                     let reason = format!("backend.instantiate: {e}");
-                    self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                    self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
                     return Err(e.into());
                 }
             }
@@ -893,7 +924,7 @@ impl SessionManager {
             // 实例化/启动失败同属零孤儿不变量（单停首句柄会泄漏 1..N-1 管线
             // + bus-watch GLib 线程; review 实证抓出）。
             let reason = format!("allocate: {e}");
-            self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+            self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
             return Err(e.into());
         }
 
@@ -902,7 +933,7 @@ impl SessionManager {
         for i in &inputs {
             if let Err(e) = backend.start(&i.handle) {
                 let reason = format!("backend.start: {e}");
-                self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
                 return Err(e.into());
             }
         }
@@ -917,7 +948,7 @@ impl SessionManager {
             let Some(inner) = guard.get_mut(id) else {
                 // 会话被并发终态清理：已 start 的句柄必须回收，不可静默孤儿。
                 let reason = "会话在 start 完成前消失".to_string();
-                self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
+                self.rollback_start_journal(id, &holder, &backend, &journal, &reason)?;
                 return Err(SessionError::UnknownSession(*id));
             };
             inner.session.pipeline = Some(handle);
@@ -936,12 +967,18 @@ impl SessionManager {
                     Ok(hook) => hook,
                     Err(reason) => {
                         let reason = format!("supervision spawn: {reason}");
-                        self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
-                        if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
-                            inner.session.pipeline = None;
-                            inner.session.inputs.clear();
-                        }
-                        return Err(SessionError::BackendUnavailable(reason));
+                        return match self
+                            .rollback_start_journal(id, &holder, &backend, &journal, &reason)
+                        {
+                            Ok(()) => {
+                                if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                                    inner.session.pipeline = None;
+                                    inner.session.inputs.clear();
+                                }
+                                Err(SessionError::BackendUnavailable(reason))
+                            }
+                            Err(rollback) => Err(rollback),
+                        };
                     }
                 }
             }
@@ -957,13 +994,17 @@ impl SessionManager {
             }
             self.stop_hooks.lock().unwrap().remove(id);
             let reason = format!("publish running: {e}");
-            self.rollback_start_journal(id, &holder, &backend, &journal, &reason);
-            // 失败会话不得投影出活动输入（句柄已由 journal 逆序 stop）。
-            if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
-                inner.session.pipeline = None;
-                inner.session.inputs.clear();
-            }
-            return Err(e);
+            return match self.rollback_start_journal(id, &holder, &backend, &journal, &reason) {
+                Ok(()) => {
+                    // 失败会话不得投影出活动输入（句柄已由 journal 逆序 stop）。
+                    if let Some(inner) = self.sessions.lock().unwrap().get_mut(id) {
+                        inner.session.pipeline = None;
+                        inner.session.inputs.clear();
+                    }
+                    Err(e)
+                }
+                Err(rollback) => Err(rollback),
+            };
         }
         {
             let mut guard = self.sessions.lock().unwrap();
@@ -972,11 +1013,9 @@ impl SessionManager {
             };
             Self::transition_state(&mut inner.session.state, SessionState::Running)?;
         }
-        self.emit(RuntimeEvent::SessionStateChanged {
-            session_id: id.0,
-            from: "reserved".into(),
-            to: "running".into(),
-        });
+        // `set_phase(Starting → Running)` already emitted the single Running
+        // event; a second manual emit here would double-count evidence
+        // (2026-12-10 audit: stop had the same double-released bug).
         Ok(())
     }
 
@@ -1029,6 +1068,14 @@ impl SessionManager {
                 .map(|i| i.handle)
                 .filter(|h| !stopped.contains(h))
                 .collect();
+            // Start-rollback fail-closed leaves unconfirmed handles here; the
+            // session is in Stopping with resources still held, so a retry
+            // must include them even though `session.inputs` was cleared.
+            for h in &inner.pending_stop_inputs {
+                if !stopped.contains(h) && !hs.contains(h) {
+                    hs.push(*h);
+                }
+            }
             if hs.is_empty() {
                 if let Some(h) = inner.session.pipeline {
                     if !stopped.contains(&h) {
@@ -1138,6 +1185,7 @@ impl SessionManager {
             // Alpha-1: 句柄表同步清空（released 投影诚实——无活动输入）。
             inner.session.inputs = Vec::new();
             inner.stopped_inputs.clear();
+            inner.pending_stop_inputs.clear();
             if let Err(e) =
                 Self::transition_state(&mut inner.session.state, SessionState::Releasing)
             {
@@ -1161,11 +1209,9 @@ impl SessionManager {
                 inner.stop_in_flight = false;
             }
         }
-        self.emit(RuntimeEvent::SessionStateChanged {
-            session_id: id.0,
-            from: "running".into(),
-            to: "released".into(),
-        });
+        // `set_phase(Stopping → Released)` emitted the single Released event;
+        // the old manual `running → released` emit double-decremented
+        // active_sessions (2026-12-10 audit).
         // A2-8-02-E（第八轮 E-5）: 停止完成——移除本 Session 的 hook 条目
         //（防 Runtime 引用残留; 他 Session 条目不受影响）。
         self.stop_hooks.lock().unwrap().remove(id);
@@ -1193,6 +1239,10 @@ impl SessionManager {
                 )))
             }
         }
+        // Terminal close (Terminated/ProvisioningFailed/BindingFailed/StartFailed)
+        // must decrement the health fold exactly once. Released sessions already
+        // emitted it via set_phase; the per-session flag makes this idempotent.
+        self.emit_released_projection_once(id);
         if let Some(inner) = self.sessions.lock().unwrap().remove(id) {
             // 兜底零孤儿 (终态正常已释放; 防御性回收)。
             self.resources.release_allocation(inner.holder);
@@ -1334,6 +1384,8 @@ impl SessionManager {
                     expired_ids
                 ),
             });
+            // Terminal cleanup must decrement the health fold exactly once.
+            self.emit_released_projection_once(&sid);
         }
 
         let holders: Vec<(SessionId, Uuid, SessionPhase)> = self
@@ -1494,6 +1546,12 @@ impl SessionManager {
         if from == to {
             return Ok(());
         }
+        // Health release accounting is per-session idempotent: stop(), close()
+        // and terminal-failure projections may race/overlap; the reducer must
+        // see exactly one `released` per created session.
+        if to == SessionPhase::Released && inner.released_emitted {
+            return Ok(());
+        }
         if !from.can_transition_to(to) {
             drop(guard);
             self.emit(RuntimeEvent::SessionFailed {
@@ -1504,6 +1562,9 @@ impl SessionManager {
                 "非法相位迁移 {from:?} → {to:?}"
             )));
         }
+        if to == SessionPhase::Released {
+            inner.released_emitted = true;
+        }
         inner.session.phase = to;
         drop(guard);
         self.emit(RuntimeEvent::SessionStateChanged {
@@ -1512,6 +1573,29 @@ impl SessionManager {
             to: format!("{to:?}").to_lowercase(),
         });
         Ok(())
+    }
+
+    /// Emit the single health-projection `released` event for terminal-failure
+    /// and close paths that do not transition through `SessionPhase::Released`
+    /// (StartFailed/Terminated/ProvisioningFailed/BindingFailed). The actual
+    /// phase stays as-is (diagnostic truth); only the health fold is notified.
+    fn emit_released_projection_once(&self, id: &SessionId) {
+        let from = {
+            let mut guard = self.sessions.lock().unwrap();
+            let Some(inner) = guard.get_mut(id) else {
+                return;
+            };
+            if inner.released_emitted {
+                return;
+            }
+            inner.released_emitted = true;
+            inner.session.phase
+        };
+        self.emit(RuntimeEvent::SessionStateChanged {
+            session_id: id.0,
+            from: format!("{from:?}").to_lowercase(),
+            to: "released".into(),
+        });
     }
 
     /// 粗态迁移守卫 (P0-2): 白名单外拒绝。
@@ -1538,8 +1622,13 @@ impl SessionManager {
     /// 2. allocation 释放 (journal 含 AllocationAcquired 时恰一次);
     /// 3. lease + reservation 归还 (journal 含 LeasesHeld 时恰一次)。
     ///
-    /// 收尾: StartFailed 相位 + failure-specific SessionFailed 事件
-    /// (与原各失败分支语义一致)。
+    /// **P1-2 fail-closed（2026-12-10 审计）**: 任一 `backend.stop` 未确认
+    /// 死亡 ⇒ 不释放 allocation/lease/reservation、不标 StartFailed，而是保持
+    /// `Stopping` + `pending_stop_inputs`，返回 Pipeline 错误，允许 `stop()`
+    /// 重试。旧实现吞掉 stop 错误后照样释放资源并标 StartFailed，会与仍存活
+    /// 的子进程/管线形成双采且永无可重试路径。
+    ///
+    /// 收尾: 全部确认死亡后 StartFailed + SessionFailed + 一次 released 投影。
     fn rollback_start_journal(
         &self,
         id: &SessionId,
@@ -1547,19 +1636,64 @@ impl SessionManager {
         backend: &Arc<dyn MediaBackend>,
         journal: &[CompletedStep],
         reason: &str,
-    ) {
+    ) -> Result<(), SessionError> {
         // reverse walk: 句柄即时逆序 stop; AllocationAcquired/LeasesHeld 归入
         // 固定后段 (安全序: 句柄 teardown 全部完成前不得释放 allocation)。
         let mut allocated = false;
         let mut leases_held = false;
+        let mut confirmed: Vec<PipelineHandle> = Vec::new();
+        let mut failures: Vec<(PipelineHandle, PipelineError)> = Vec::new();
         for step in journal.iter().rev() {
             match step {
-                CompletedStep::Instantiated(h) => {
-                    let _ = backend.stop(h);
-                }
+                CompletedStep::Instantiated(h) => match backend.stop(h) {
+                    Ok(()) => confirmed.push(*h),
+                    Err(e) => failures.push((*h, e)),
+                },
                 CompletedStep::AllocationAcquired => allocated = true,
                 CompletedStep::LeasesHeld => leases_held = true,
             }
+        }
+        if !failures.is_empty() {
+            // Keep the resource claims and let SessionManager::stop retry the
+            // unconfirmed handles. Direct phase assignment is intentional:
+            // stop() intentionally rejects Starting, but this is a rollback
+            // unwinding a failed start (no backend.start is in flight).
+            {
+                let mut guard = self.sessions.lock().unwrap();
+                if let Some(inner) = guard.get_mut(id) {
+                    inner.session.phase = SessionPhase::Stopping;
+                    inner.stop_in_flight = false;
+                    inner.session.pipeline = None;
+                    inner.session.inputs.clear();
+                    for h in &confirmed {
+                        if !inner.stopped_inputs.contains(h) {
+                            inner.stopped_inputs.push(*h);
+                        }
+                    }
+                    for (h, _) in &failures {
+                        if !inner.pending_stop_inputs.contains(h) {
+                            inner.pending_stop_inputs.push(*h);
+                        }
+                    }
+                    if let Some((_, e)) = failures.first() {
+                        inner.session.health.last_error =
+                            Some(format!("start rollback backend.stop: {e}"));
+                    }
+                }
+            }
+            let detail = failures
+                .iter()
+                .map(|(h, e)| format!("{h:?}: {e}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.emit(RuntimeEvent::SessionFailed {
+                session_id: id.0,
+                reason: format!(
+                    "start rollback 未确认 {} 个句柄死亡; allocation/lease/reservation 保持占用 (fail-closed, 可重试 stop): {detail}",
+                    failures.len()
+                ),
+            });
+            return Err(SessionError::Pipeline(failures.remove(0).1));
         }
         if allocated {
             self.resources.release_allocation(*holder);
@@ -1572,6 +1706,8 @@ impl SessionManager {
             session_id: id.0,
             reason: reason.to_string(),
         });
+        self.emit_released_projection_once(id);
+        Ok(())
     }
 
     /// start 失败回滚 (全部租约 + reservation; allocation 已由调用方处理)。
@@ -1730,6 +1866,15 @@ mod tests {
         lm: Arc<dyn LmTrait>,
         tuning: SessionTuning,
     ) -> SessionManager {
+        manager_with_log(backend, devices, lm, tuning).0
+    }
+
+    fn manager_with_log(
+        backend: Arc<dyn MediaBackend>,
+        devices: &[DeviceInfo],
+        lm: Arc<dyn LmTrait>,
+        tuning: SessionTuning,
+    ) -> (SessionManager, Arc<crate::events::RuntimeEventLog>) {
         let resources = SharedResourceRegistry::new(ResourceRegistry::derive_from_discovery(
             &port_registry_for_devices(devices),
         ));
@@ -1738,7 +1883,7 @@ mod tests {
             crate::supervisor::RestartPolicy::default(),
             event_log.clone(),
         )));
-        SessionManager::new(
+        let manager = SessionManager::new(
             resources,
             lm,
             sup,
@@ -1749,8 +1894,9 @@ mod tests {
             None,
             MaterializeMode::Diagnostic,
             tuning,
-            event_log,
-        )
+            event_log.clone(),
+        );
+        (manager, event_log)
     }
 
     fn mock_manager(devices: &[DeviceInfo], lm: Arc<dyn LmTrait>) -> SessionManager {
@@ -2585,6 +2731,8 @@ mod tests {
         Stop,
         /// P1-2: 仅第一次 stop 调用失败（验证 fail-closed 后显式重试）。
         StopOnce,
+        /// W1 audit: second start fails, first rollback stop fails once.
+        StartSecondStopOnce,
         /// Alpha-1: 从不失败（多句柄 stop 计数测试载体）。
         Never,
     }
@@ -2646,13 +2794,24 @@ mod tests {
                     ));
                 }
             }
+            if self.fail_at == FailAt::StartSecondStopOnce {
+                let n = self.starts.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    return Err(crate::pipeline::PipelineError::StartFailed(
+                        "injected-start-second".into(),
+                    ));
+                }
+            }
             Ok(())
         }
         fn stop(&self, handle: &PipelineHandle) -> Result<(), crate::pipeline::PipelineError> {
             self.stop_called.store(true, Ordering::SeqCst);
             let call = self.stops.fetch_add(1, Ordering::SeqCst);
             self.stop_order.lock().unwrap().push(handle.0);
-            if self.fail_at == FailAt::Stop || (self.fail_at == FailAt::StopOnce && call == 0) {
+            if self.fail_at == FailAt::Stop
+                || (matches!(self.fail_at, FailAt::StopOnce | FailAt::StartSecondStopOnce)
+                    && call == 0)
+            {
                 return Err(crate::pipeline::PipelineError::StopFailed(
                     "injected stop failure".into(),
                 ));
@@ -3247,6 +3406,137 @@ mod tests {
     }
 
     #[test]
+    fn session_rt_01_stop_emits_single_released_event() {
+        // 2026-12-10 audit: set_phase(Released) already emits; the old manual
+        // `running -> released` emit made the reducer decrement twice.
+        let devices = mock_devices();
+        let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let (mgr, log) = manager_with_log(
+            Arc::new(MockBackend),
+            &devices,
+            lm,
+            SessionTuning::default(),
+        );
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        mgr.start(&sid).expect("start");
+        mgr.stop(&sid).expect("stop");
+        let events = log.drain();
+        let released = events
+            .iter()
+            .filter(
+                |e| matches!(e, RuntimeEvent::SessionStateChanged { to, .. } if to == "released"),
+            )
+            .count();
+        assert_eq!(released, 1, "stop must emit exactly one released event");
+        let fold = crate::health::reduce(
+            &crate::health::HealthFold::bootstrap(crate::health::AgentState::Ready),
+            &events,
+        );
+        assert_eq!(fold.active_sessions, 0);
+        assert_eq!(fold.agent, crate::health::AgentState::Ready);
+    }
+
+    #[test]
+    fn session_rt_01_failed_start_releases_active_count_once() {
+        // SessionCreated is emitted before lease/binding; a failed start must
+        // project exactly one released so active_sessions does not leak.
+        let devices = mock_devices();
+        let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let (mgr, log) = manager_with_log(
+            FailingBackend::new(FailAt::Instantiate),
+            &devices,
+            lm,
+            SessionTuning::default(),
+        );
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        let err = mgr.start(&sid).expect_err("instantiate must fail");
+        assert!(matches!(err, SessionError::Pipeline(_)));
+        let events = log.drain();
+        let released = events
+            .iter()
+            .filter(
+                |e| matches!(e, RuntimeEvent::SessionStateChanged { to, .. } if to == "released"),
+            )
+            .count();
+        assert_eq!(released, 1, "failed start must release exactly once");
+        let fold = crate::health::reduce(
+            &crate::health::HealthFold::bootstrap(crate::health::AgentState::Ready),
+            &events,
+        );
+        assert_eq!(fold.active_sessions, 0, "active_sessions must not leak");
+    }
+
+    #[test]
+    fn session_rt_01_start_rollback_stop_failure_is_fail_closed_and_retryable() {
+        // W1 audit: a rollback whose backend.stop is unconfirmed must NOT release
+        // resources or mark StartFailed. It stays Stopping with pending handles;
+        // the next stop() retries only the unconfirmed handle.
+        let devices = two_devices();
+        let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let backend = FailingBackend::new(FailAt::StartSecondStopOnce);
+        let (mgr, log) = manager_with_log(
+            backend.clone(),
+            &devices,
+            lm.clone(),
+            SessionTuning::default(),
+        );
+        let sid = mgr
+            .create(intent_for_all(&devices))
+            .expect("multi-device create");
+        let err = mgr.start(&sid).expect_err("second start must fail");
+        assert!(matches!(err, SessionError::Pipeline(_)));
+
+        let s = mgr.status(&sid).expect("session retained");
+        assert_eq!(
+            s.phase,
+            SessionPhase::Stopping,
+            "unconfirmed rollback keeps Stopping (retryable)"
+        );
+        assert!(!s.leases.is_empty(), "leases must stay held (fail-closed)");
+        mgr.resources.with_inner(|reg| {
+            for r in &reg.resources {
+                assert_eq!(
+                    r.state,
+                    crate::resource::ResourceState::Allocated,
+                    "allocation must stay held: {}",
+                    r.name
+                );
+            }
+        });
+        assert!(!lm.health().is_empty(), "lease table still holds the claim");
+        let events = log.drain();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    RuntimeEvent::SessionStateChanged { to, .. } if to == "released"
+                ))
+                .count(),
+            0,
+            "fail-closed rollback must not project released"
+        );
+
+        mgr.stop(&sid).expect("retry confirms death and releases");
+        let s = mgr.status(&sid).expect("session retained");
+        assert_eq!(s.phase, SessionPhase::Released);
+        assert!(s.leases.is_empty());
+        assert_zero_orphans(&mgr, &lm);
+        let events = log.drain();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    RuntimeEvent::SessionStateChanged { to, .. } if to == "released"
+                ))
+                .count(),
+            1,
+            "successful retry emits exactly one released"
+        );
+    }
+
+    #[test]
     fn resource_rt_01_stop_failure_multi_resource_holds_everything_fail_closed() {
         // P1-2 × 多资源: 任一 backend.stop 未确认死亡 ⇒ 全部资源保持占用
         // (宁可设备占用待人工/重试, 不可归还租约后双采)。
@@ -3465,14 +3755,15 @@ mod tests {
             proj.kind_counts.get("resource_reservation_expired"),
             Some(&1)
         );
-        // reducer 集成: 资源面降级可观测 (Degraded), 活跃会话未被偷释放 (仍 1,
-        // Terminated 非 Released — 会话平面释放语义不由资源过期伪造)。
+        // reducer 集成: 资源面降级仍可观测 (Degraded 告警保留), 但 Terminated
+        // 会话必须经一次 released 投影归还 active_sessions（2026-12-10 审计：
+        // 旧语义把它永久计为活跃，/health 会永远停在 Degraded/Capturing）。
         let fold = crate::health::reduce(
             &crate::health::HealthFold::bootstrap(crate::health::AgentState::Ready),
             &drained,
         );
         assert_eq!(fold.agent, crate::health::AgentState::Degraded);
-        assert_eq!(fold.active_sessions, 1);
+        assert_eq!(fold.active_sessions, 0);
     }
 
     // ── A2-8-02-E: 停止生命周期 hook 缝 ────────────────────────────────────
