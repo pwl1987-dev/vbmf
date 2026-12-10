@@ -49,7 +49,7 @@ pub const MAX_REQUEST_BYTES: usize = 1_048_576;
 /// 管理面并发连接上限（防线程/FD 耗尽；无认证管理面的资源兜底）。
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// 单请求总读时限（防 slowloris 逐字节拖死连接线程——每读 10s 超时挡不住持续微流）。
-const MAX_REQUEST_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const MAX_REQUEST_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// 连接计数守卫：线程退出（含 panic unwind）时归还计数。
@@ -641,10 +641,17 @@ pub fn serve_forever(listener: TcpListener, ctx: TransportContext) {
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
         ACTIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _guard = ActiveConnGuard;
-            serve_connection(stream, &ctx);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("vbmf-transport-conn".into())
+            .spawn(move || {
+                let _guard = ActiveConnGuard;
+                serve_connection(stream, &ctx);
+            });
+        if let Err(e) = spawned {
+            // spawn 失败时闭包（含 stream）被丢弃 → 连接关闭；归还计数。
+            ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+            tracing::error!(error = %e, "transport connection thread spawn failed");
+        }
     }
 }
 

@@ -165,13 +165,26 @@ fn restore_default(sig: libc::c_int) {
     }
 }
 
+/// 选择 SIGTERM drain 的 SessionManager。
+///
+/// Production composition root 把真实会话登记在 `internal_mgr`（internal
+/// Runtime Control 入口）；diagnostic auto-start 路径登记在 `api_mgr`。
+/// 旧实现只看 `api_mgr`，生产 SIGTERM 不 drain 任何会话 → ffmpeg 子进程
+/// 在 `process::exit(0)`（不跑 Drop）后残留。internal 优先，api 兜底。
+pub fn select_shutdown_manager<'a, T>(
+    api: Option<&'a T>,
+    internal: Option<&'a T>,
+) -> Option<&'a T> {
+    internal.or(api)
+}
+
 /// SE-01A S3：经 SessionManager（唯一 lifecycle owner）逆序停止全部活跃
 /// Session。`runtime_state()` 的 sessions 投影来自 HashMap（无创建序），
 /// 因此经 `status()` 读取每会话 `created_at` 按创建时间**降序**停止（S3
 /// 逆序语义；同毫秒并列以 session_id 降序决出确定序）。只有持运行态
-/// （pipeline 已物化/Running/Starting/Degraded）的会话调用 stop；空闲相位
-/// （Leased 等）交由进程退出自然消亡，避免 double-stop 噪音。stop 失败只
-/// 记录并继续 drain（best-effort，诚实记录）。
+/// （pipeline 已物化/Running/Starting/Degraded/Stopping）的会话调用 stop；
+/// 空闲相位（Leased 等）交由进程退出自然消亡，避免 double-stop 噪音。
+/// stop 失败只记录并继续 drain（best-effort，诚实记录）。
 ///
 /// 返回实际执行了 stop 的 session id（按停止顺序）。
 pub fn stop_all_sessions(
@@ -188,7 +201,10 @@ pub fn stop_all_sessions(
             let live = full.pipeline.is_some()
                 || matches!(
                     full.phase,
-                    SessionPhase::Running | SessionPhase::Starting | SessionPhase::Degraded
+                    SessionPhase::Running
+                        | SessionPhase::Starting
+                        | SessionPhase::Stopping
+                        | SessionPhase::Degraded
                 );
             live.then_some((full.created_at, id))
         })
@@ -229,6 +245,23 @@ mod se_01a_tests {
         assert_eq!(classify_signal_byte(libc::SIGHUP as u8), None);
         assert_eq!(classify_signal_byte(0), None);
         assert_eq!(classify_signal_byte(255), None);
+    }
+
+    #[test]
+    fn se_01a_shutdown_manager_prefers_internal_production_manager() {
+        // 生产会话登记在 internal_mgr；旧实现只看 api_mgr → 生产 SIGTERM 不 drain。
+        let api = 1u8;
+        let internal = 2u8;
+        assert_eq!(
+            select_shutdown_manager(Some(&api), Some(&internal)),
+            Some(&internal)
+        );
+        assert_eq!(select_shutdown_manager(Some(&api), None), Some(&api));
+        assert_eq!(
+            select_shutdown_manager(None, Some(&internal)),
+            Some(&internal)
+        );
+        assert_eq!(select_shutdown_manager::<u8>(None, None), None);
     }
 
     #[test]

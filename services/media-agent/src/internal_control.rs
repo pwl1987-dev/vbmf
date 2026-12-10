@@ -27,6 +27,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -36,7 +37,18 @@ use crate::idempotency::CommandIdempotency;
 use crate::runtime_query::RuntimeQuery;
 use crate::transport::{
     map_command_request, map_dispatch, parse_request, ParsedRequest, MAX_REQUEST_BYTES,
+    MAX_REQUEST_DURATION,
 };
+
+/// 内部控制在途连接计数 + RAII 归还（panic unwind 也归还）。
+static ACTIVE_INTERNAL_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct InternalConnGuard;
+impl Drop for InternalConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_INTERNAL_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// JSON-RPC 方法封闭词表（D2; 新方法须过架构评审并显式更新快照测试）。
 pub const METHODS: &str = "runtime.query/command.dispatch/events.projection/agent.health";
@@ -186,10 +198,16 @@ fn error_body(msg: &str) -> String {
 /// 单连接处理（读循环/超限防放大/`Connection: close`——transport::serve_connection
 /// 同形态; 无静态文件面）。
 pub fn serve_connection_internal(mut stream: TcpStream, ctx: &InternalControlContext) {
+    let started = std::time::Instant::now();
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut parsed: Option<ParsedRequest> = None;
     loop {
+        // 总请求时限（与 transport 同形态）：每读 10s 超时挡不住 slowloris
+        // 逐字节微流；64 条慢连接可永久占满无认证命令面。
+        if started.elapsed() > MAX_REQUEST_DURATION {
+            break;
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -238,8 +256,6 @@ pub fn serve_connection_internal(mut stream: TcpStream, ctx: &InternalControlCon
 /// （EMFILE/ENFILE 下 100% CPU 自旋），且无连接上限。改为显式 accept 退避 +
 /// 与 transport 同形态的连接上限（超限直接关闭，不 spawn 线程）。
 pub fn serve_forever_internal(listener: TcpListener, ctx: InternalControlContext) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     const MAX_CONCURRENT: usize = 64;
 
     loop {
@@ -251,7 +267,7 @@ pub fn serve_forever_internal(listener: TcpListener, ctx: InternalControlContext
                 continue;
             }
         };
-        if ACTIVE.load(Ordering::SeqCst) >= MAX_CONCURRENT {
+        if ACTIVE_INTERNAL_CONNECTIONS.load(Ordering::SeqCst) >= MAX_CONCURRENT {
             tracing::warn!(
                 limit = MAX_CONCURRENT,
                 "internal control 连接数达上限，拒绝新连接"
@@ -261,12 +277,19 @@ pub fn serve_forever_internal(listener: TcpListener, ctx: InternalControlContext
         }
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        ACTIVE_INTERNAL_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            serve_connection_internal(stream, &ctx);
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("vbmf-internal-control".into())
+            .spawn(move || {
+                let _guard = InternalConnGuard;
+                serve_connection_internal(stream, &ctx);
+            });
+        if let Err(e) = spawned {
+            // spawn 失败时闭包（含 stream）被丢弃 → 连接关闭；归还计数。
+            ACTIVE_INTERNAL_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+            tracing::error!(error = %e, "internal control connection thread spawn failed");
+        }
     }
 }
 

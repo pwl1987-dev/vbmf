@@ -856,9 +856,36 @@ fn main() {
         ?cause,
         "graceful shutdown signal received; draining sessions"
     );
-    if let Some(manager) = api_mgr.as_ref() {
+    if let Some(manager) =
+        media_agent::shutdown::select_shutdown_manager(api_mgr.as_ref(), internal_mgr.as_ref())
+    {
         let stopped = media_agent::shutdown::stop_all_sessions(manager);
         tracing::info!(count = stopped.len(), "graceful shutdown: sessions drained");
+        // Fail-closed: 仍有 Starting/Stopping/Running/Degraded 会话 = 停止未确认。
+        // 不谎报 exit 0；systemd on-failure + KillMode=control-group 回收 cgroup。
+        let remaining = manager
+            .runtime_state()
+            .sessions
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.phase,
+                    media_agent::session::SessionPhase::Running
+                        | media_agent::session::SessionPhase::Starting
+                        | media_agent::session::SessionPhase::Stopping
+                        | media_agent::session::SessionPhase::Degraded
+                )
+            })
+            .count();
+        if remaining > 0 {
+            tracing::error!(
+                remaining,
+                "graceful shutdown incomplete: session stop unconfirmed (exit 2)"
+            );
+            std::process::exit(2);
+        }
+    } else {
+        tracing::warn!("graceful shutdown: no SessionManager attached; no sessions drained");
     }
     tracing::info!("graceful shutdown complete");
     std::process::exit(0);
@@ -885,6 +912,14 @@ fn main() {
 #[cfg(feature = "ffmpeg-backend")]
 fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -> ! {
     use std::sync::{Arc, Mutex};
+
+    // Network-only returns before bootstrap::build(); run the same fail-closed
+    // control-plane bind guard here, using the Config that will bind the listener.
+    let network_cfg = media_agent::config::Config::from_env();
+    if let Err(e) = media_agent::bootstrap::assert_control_bind_safe(&network_cfg) {
+        eprintln!("rpc_bind 不安全 (fail-closed): {e}");
+        std::process::exit(2);
+    }
 
     let agent_state = Arc::new(Mutex::new(media_agent::health::AgentState::Starting));
     let composition = media_agent::bootstrap::build_ffmpeg_network_only_composition()
@@ -946,7 +981,7 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
             )),
             switch_readback: None,
         };
-        let rpc_bind = media_agent::config::Config::from_env().rpc_bind;
+        let rpc_bind = network_cfg.rpc_bind.clone();
         std::thread::spawn(move || match std::net::TcpListener::bind(&rpc_bind) {
             Ok(listener) => {
                 tracing::info!(bind = %rpc_bind, "internal runtime control listening (network-only; /internal/v1/agent; 默认回环·私有 bind 为显式运维动作·该面无认证不公网, RCE-D3-R)");
@@ -968,7 +1003,7 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
         hls_dir: None,
         switch_readback: None,
     };
-    let health_bind = media_agent::config::Config::from_env().health_bind;
+    let health_bind = network_cfg.health_bind.clone();
     std::thread::spawn(move || match std::net::TcpListener::bind(&health_bind) {
         Ok(listener) => {
             tracing::info!(

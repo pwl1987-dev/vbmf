@@ -46,6 +46,21 @@ pub struct BootstrapContext {
     pub agent_state: Arc<std::sync::Mutex<AgentState>>,
 }
 
+/// Fail-closed guard for the unauthenticated internal control plane.
+///
+/// Shared by the Device root (`build()`) and the Network-only root
+/// (`run_network_only_runtime`); the latter previously bypassed this check
+/// because it returns before `build()`. Must be called with the same Config
+/// used to bind the listener.
+pub fn assert_control_bind_safe(config: &Config) -> Result<(), String> {
+    let warnings = config.rpc_bind_security_warnings();
+    if warnings.is_empty() {
+        Ok(())
+    } else {
+        Err(warnings.join("; "))
+    }
+}
+
 /// 唯一构造入口。构造失败 = fail-closed 进程退出（无媒体行为可泄漏）。
 pub fn build() -> BootstrapContext {
     // Gate 2.1: load config shape from env.
@@ -54,11 +69,8 @@ pub fn build() -> BootstrapContext {
     // P1-2 (用户 §二十二): RPC 绑定安全校验 — Rust 不负责 Auth, RPC 须 localhost/UDS.
     // 2026-12-09 复核（落实 config.rs:21-24 既定「fail-closed 升级」意图）：从「仅告警」
     // 改为拒启——无认证的 internal control 面绝不允许以 0.0.0.0/:: 暴露。
-    let rpc_warnings = config.rpc_bind_security_warnings();
-    if !rpc_warnings.is_empty() {
-        for w in &rpc_warnings {
-            eprintln!("rpc_bind 不安全 (fail-closed): {w}");
-        }
+    if let Err(e) = assert_control_bind_safe(&config) {
+        eprintln!("rpc_bind 不安全 (fail-closed): {e}");
         std::process::exit(2);
     }
 
@@ -783,6 +795,28 @@ mod rf_src_rtmp_02_tg2_tests {
             Err(e) => e,
         };
         assert!(err.contains("MEDIA_AGENT_NETWORK_BINDING"), "{err}");
+    }
+
+    #[test]
+    fn rpc_bind_fail_closed_guard_covers_device_and_network_only() {
+        // Shared guard used by build() and network-only startup. Public wildcard
+        // binds are rejected; loopback/private binds are allowed.
+        let mut cfg = Config::default();
+        assert!(assert_control_bind_safe(&cfg).is_ok(), "default loopback");
+        for insecure in ["0.0.0.0:50051", "[::]:50051"] {
+            cfg.rpc_bind = insecure.into();
+            assert!(
+                assert_control_bind_safe(&cfg).is_err(),
+                "{insecure} must fail closed"
+            );
+        }
+        for safe in ["127.0.0.1:50051", "172.17.0.1:50051"] {
+            cfg.rpc_bind = safe.into();
+            assert!(
+                assert_control_bind_safe(&cfg).is_ok(),
+                "{safe} must be allowed"
+            );
+        }
     }
 }
 
