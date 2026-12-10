@@ -195,6 +195,10 @@ struct RecoverGuard<'a> {
 impl Drop for RecoverGuard<'_> {
     fn drop(&mut self) {
         self.ctrl.recovering.lock().unwrap().remove(&self.handle);
+        // W2-BOUND-01: once this recover is no longer in flight and the handle
+        // has no plan left, its retirement tombstone cannot fence anything
+        // anymore — reclaim it. Handles are monotonic and never reused.
+        self.ctrl.reclaim_retired_if_idle(&self.handle);
     }
 }
 
@@ -343,6 +347,30 @@ impl GStreamerPipelineController {
             let _ = handle;
             Ok(())
         }
+    }
+
+    /// W2-BOUND-01: retire tombstones are only needed while a stopped handle can
+    /// still have an in-flight recover. Once no recover is running and the plan is
+    /// gone, a future recover fails at the plan lookup before touching the device,
+    /// so the tombstone can be dropped. Handles are monotonic (never reused).
+    #[cfg(feature = "gstreamer-backend")]
+    fn reclaim_retired_if_idle(&self, handle: &PipelineHandle) {
+        {
+            let in_flight = self.recovering.lock().unwrap();
+            if in_flight.contains(handle) {
+                return;
+            }
+        }
+        let plan_present = {
+            let plans = self.recover_plans.lock().unwrap();
+            plans.contains_key(handle)
+        };
+        if plan_present {
+            return;
+        }
+        // The plan lock is released before taking retired (stop's lock order is
+        // retired -> instances -> plan; never invert it while holding plan).
+        self.retired.lock().unwrap().remove(handle);
     }
 
     /// RAII recover-in-flight exclusion (see `recovering`).
@@ -555,12 +583,19 @@ impl MediaBackend for GStreamerPipelineController {
         // stop 清理后把管线复活，形成脱离会话的孤儿 DeckLink 管线。
         let (inst, plan_known) = {
             let mut retired = self.retired.lock().unwrap();
-            retired.insert(*handle);
             let inst = self.instances.lock().unwrap().remove(handle);
             // 已知 handle 但实例缺席 = 上一次 recover 已拆旧实例且重建失败。
             // 此时 stop 仍须清理注册面（health/anatomy/plan），否则条目永久残留、
             // active_pipelines 说谎；对会话而言停止已达成，按幂等成功返回。
             let plan_known = self.recover_plans.lock().unwrap().contains_key(handle);
+            if inst.is_none() && !plan_known {
+                // Unknown handle: do not create a retirement tombstone (it
+                // would never be reclaimed because no plan exists to remove).
+                return Err(PipelineError::StartFailed(format!(
+                    "未知 pipeline handle (stop): {handle:?}"
+                )));
+            }
+            retired.insert(*handle);
             (inst, plan_known)
         };
         if let Some(mut inst) = inst {
@@ -572,9 +607,7 @@ impl MediaBackend for GStreamerPipelineController {
                 return Err(e);
             }
         } else if !plan_known {
-            return Err(PipelineError::StartFailed(format!(
-                "未知 pipeline handle (stop): {handle:?}"
-            )));
+            unreachable!("unknown handle returned above")
         }
         crate::pipeline_events::HEALTH_ARCS
             .lock()
@@ -589,6 +622,9 @@ impl MediaBackend for GStreamerPipelineController {
             .unwrap()
             .retain(|(h, _, _), _| h != handle);
         self.recover_plans.lock().unwrap().remove(handle);
+        // W2-BOUND-01: no plan + no in-flight recover = tombstone no longer
+        // fences anything. An in-flight recover reclaims it in its guard drop.
+        self.reclaim_retired_if_idle(handle);
         Ok(())
     }
     fn recover(&self, handle: &PipelineHandle) -> Result<(), PipelineError> {
@@ -1676,6 +1712,61 @@ mod rh_bus_isolation_tests {
             "h2 在 h1 stop 后 recover 仍独立交付"
         );
         let _ = MediaBackend::stop(&ctrl, &h2);
+    }
+}
+
+// —— W2-BOUND-01: retired tombstone reclamation ——
+#[cfg(all(test, feature = "gstreamer-backend"))]
+mod retired_bound_tests {
+    use super::*;
+    use crate::contracts::backend::MediaBackend;
+    use crate::pipeline::PipelinePlan;
+
+    fn start_one(ctrl: &GStreamerPipelineController) -> PipelineHandle {
+        let h = MediaBackend::instantiate(ctrl, &PipelinePlan::self_test()).expect("instantiate");
+        MediaBackend::start(ctrl, &h).expect("start");
+        h
+    }
+
+    #[test]
+    fn w2_bound_retired_tombstone_is_reclaimed_after_stop() {
+        let ctrl = GStreamerPipelineController::new();
+        let h = start_one(&ctrl);
+        MediaBackend::stop(&ctrl, &h).expect("stop");
+        assert!(
+            ctrl.retired.lock().unwrap().is_empty(),
+            "no in-flight recover + no plan ⇒ tombstone must be reclaimed"
+        );
+        assert!(ctrl.recover_plans.lock().unwrap().is_empty());
+        assert!(ctrl.instances.lock().unwrap().is_empty());
+        assert!(crate::pipeline_events::read_health(&h).is_none());
+    }
+
+    #[test]
+    fn w2_bound_unknown_stop_does_not_create_a_permanent_tombstone() {
+        let ctrl = GStreamerPipelineController::new();
+        let unknown = PipelineHandle(999_999);
+        assert!(MediaBackend::stop(&ctrl, &unknown).is_err());
+        assert!(
+            ctrl.retired.lock().unwrap().is_empty(),
+            "unknown handle must not seed an unreclaimable retirement entry"
+        );
+    }
+
+    #[test]
+    fn w2_bound_create_stop_churn_leaves_no_growing_tables() {
+        let ctrl = GStreamerPipelineController::new();
+        for _ in 0..20 {
+            let h = start_one(&ctrl);
+            MediaBackend::stop(&ctrl, &h).expect("stop");
+        }
+        assert!(
+            ctrl.retired.lock().unwrap().is_empty(),
+            "retired must be bounded at 0"
+        );
+        assert!(ctrl.recover_plans.lock().unwrap().is_empty());
+        assert!(ctrl.instances.lock().unwrap().is_empty());
+        assert!(ctrl.recovering.lock().unwrap().is_empty());
     }
 }
 
