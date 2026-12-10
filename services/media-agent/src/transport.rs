@@ -336,9 +336,13 @@ pub(crate) fn health_snapshot_json(
     // P1-6: per-pipeline observability (drop/clock-lost attribution). Additive
     // wire field; process-wide counters above stay for compatibility.
     let mut pipelines: Vec<serde_json::Value> = Vec::new();
-    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // Handles are per-backend identities: a GStreamer handle N and an FFmpeg
+    // handle N are different pipelines. Dedupe on (backend, handle), never on
+    // the numeric value alone (parallel sessions made the latter drop the
+    // FFmpeg row whenever a GStreamer pipeline used the same handle).
+    let mut seen: std::collections::HashSet<(&'static str, u64)> = std::collections::HashSet::new();
     for (handle, health) in crate::pipeline_events::per_pipeline_health() {
-        seen.insert(handle.0);
+        seen.insert(("gstreamer", handle.0));
         pipelines.push(serde_json::json!({
             "handle": handle.0,
             "backend": "gstreamer",
@@ -352,7 +356,7 @@ pub(crate) fn health_snapshot_json(
     // drop/clock-lost are GStreamer-specific metrics; report 0 for FFmpeg and
     // label the backend so operators do not read them as global truth.
     for (handle, frames) in ffmpeg_frames {
-        if seen.insert(handle) {
+        if seen.insert(("ffmpeg", handle)) {
             pipelines.push(serde_json::json!({
                 "handle": handle,
                 "backend": "ffmpeg",
@@ -1080,6 +1084,50 @@ mod tests {
             v["active_pipelines"].as_u64().unwrap() as usize,
             pipelines.len(),
             "active_pipelines counts both backends"
+        );
+    }
+
+    /// Backend identity is part of the pipeline identity: a GStreamer handle and
+    /// an FFmpeg handle with the same numeric value are different pipelines. The
+    /// health projection must keep both rows (old dedupe dropped FFmpeg when a
+    /// GStreamer test/session happened to use the same number).
+    #[test]
+    fn transport_rt_01_health_keeps_ffmpeg_row_on_handle_collision() {
+        let handle = 424_242u64;
+        crate::pipeline_events::HEALTH_ARCS.lock().unwrap().insert(
+            crate::pipeline::PipelineHandle(handle),
+            Arc::new(Mutex::new(crate::pipeline::PipelineHealth::default())),
+        );
+        let ctx = TransportContext {
+            events: Arc::new(crate::events::RuntimeEventLog::new()),
+            agent_state: Arc::new(Mutex::new(crate::health::AgentState::Capturing)),
+            device_count: 1,
+            query: None,
+            idem: None,
+            hls_dir: None,
+            switch_readback: None,
+            ffmpeg_frames: Some(Arc::new(move || vec![(handle, 7u64)]) as FfmpegFrameSnapshot),
+        };
+        let (code, body) = route("GET", "/health", &[], &ctx);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let pipelines = v["pipelines"].as_array().expect("pipelines array");
+        assert!(
+            pipelines
+                .iter()
+                .any(|p| p["backend"] == "gstreamer" && p["handle"] == handle),
+            "gstreamer row missing: {pipelines:?}"
+        );
+        assert!(
+            pipelines
+                .iter()
+                .any(|p| p["backend"] == "ffmpeg" && p["handle"] == handle && p["frames"] == 7),
+            "ffmpeg row must survive numeric handle collision: {pipelines:?}"
+        );
+        assert_eq!(
+            v["active_pipelines"].as_u64().unwrap() as usize,
+            pipelines.len(),
+            "both backends count as distinct active pipelines"
         );
     }
 
