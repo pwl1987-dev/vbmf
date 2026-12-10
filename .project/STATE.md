@@ -90,7 +90,7 @@ tick 预留过期与 start 的窄竞态、`retired` 集合无界增长、`check_
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `40abce3`（`W1` Lease TTL fail-closed）；上一个包 `65ffd10`；Wave 0 起点 `c9f84dc`。
+- 写入时 live `main` = `a164062`（`W1` 治理收口）；上一个代码包 `40abce3`；Wave 0 起点 `c9f84dc`。
 - 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
 - 工作树：PR #116 旧改动在 `stash@{0}` 与远端分支双份保全；其余干净。
 - required contexts（分支保护实际值，8 个）：`rust-format`、`rust-test-matrix`、`rust-clippy`、
@@ -122,7 +122,7 @@ tick 预留过期与 start 的窄竞态、`retired` 集合无界增长、`check_
 |---|---|---|
 | 代码实现 | `40abce3` 含 Wave 0 + W1 修复 | 见 §2 提交链 |
 | 软件验证 | PASS（变更范围内） | BMD check clone：mock 582 / ffmpeg 408（2 ignored real-binary）/ gstreamer 410 / clippy mock+ffmpeg+bmd+gstreamer / fmt / ARCH gate；真实 HLS 连续性 4.08s（历史本机证据） |
-| GitHub CI | 见下 | 本文件收口时的最新 HEAD 以 GitHub 为准；中间包因连续 push 被并发取消的 run 不冒充绿 |
+| GitHub CI | PASS @ exact `a164062` | 9/9 check runs success（8 required + control-plane；gstreamer-build 经 failed-job rerun 后 success） |
 | BMD Runtime（当前 main） | **NOT DEPLOYED / 长稳 DEFERRED** | 生产 agent 仍是 `0.1.0-885b766`；Control Plane source `8b68f7b4`。v3 ladder 需独占 BMD：8080 被生产占用、`PROTECTED_PID=992634` 已不存在 ⇒ **verification deferred** |
 | DeckLink 硬件（当前 main） | **NOT EXERCISED** | 未跑 live smoke；旧 RF-FF / RF-SRC hardware evidence 只绑定当时 exact commit，不继承 |
 | 长期稳定性（当前 main） | **NOT VERIFIED** | PR-STAB-01 只绑定 `8b68f7b4` / `c569aca7` / DV `16.5a1` / kernel `7.0.0-44-generic`；main 已前进 ⇒ 绑定失效 |
@@ -130,11 +130,14 @@ tick 预留过期与 start 的窄竞态、`retired` 集合无界增长、`check_
 
 CI 事实记录：
 - `3f9b45a`、`53e9a48`、`6959f73`、`a6485b4`：9/9 success。
-- `65ffd10`：8/9 success；`hardware-test-compile` 在 checkout 阶段因 runner 访问 GitHub 超时失败
-  （GnuTLS recv error / curl 28，构建未开始），属基础设施失败，非代码失败；需 rerun。
-- `0cb4014`、`68bf10a`、`5193506`、`30cfed7`、`e2d65dc`、`5bcbb3c`、`0270f08`、`c7f1219`、`abb2cb9`
-  的部分 run 被后续 push 的 concurrency 取消；其代码被后续 exact-HEAD run 覆盖。
-- `control-plane` 在 `65ffd10` success（含 web 100/100、API DB F4b、API 非 DB 81 pass），但该 lane 仍非 required context。
+- `65ffd10`：control-plane / rust-format / rust-test-matrix / rust-clippy / session-lifecycle /
+  architecture-portability / hardware-test-compile success；gstreamer-build 与
+  `hardware-test-compile` 曾在 `actions/checkout` 阶段因 BMD runner 访问 GitHub 超时失败
+  （GnuTLS recv error -110 / curl 28，构建未开始），属基础设施失败。
+- `a164062`：**9/9 success**（gstreamer-build 在 runner 网络恢复后 failed-job rerun；构建 + SelfTest
+  lib test 全绿；hardware-test-compile 亦 success）。中间 packet 的部分 run 因连续 push 被
+  concurrency 取消；其代码被后续 exact-HEAD run 覆盖，不冒充绿。
+- `control-plane` 在 `a164062` success（含 web 100/100、API DB F4b、API 非 DB 81 pass），但该 lane 仍非 required context。
 
 补充事实：
 - 历史 RSS 根因 = 闭源 Blackmagic Desktop Video SDK 每帧泄漏（≈16.3 B/帧），DV `16.5a1` 把 live 斜率
@@ -182,7 +185,9 @@ CI 事实记录：
 - **tick 预留过期与 start 原子性**：需 claim 续期/phase 决策同锁（未修）。
 - **`retired` 有界化**：可选 ring buffer / 代际裁剪（未修，轻微）。
 - **文档门禁**：PR #116 修 27 问题 + `doc-consistency` workflow；合并前 `check_docs.py` 仍 exit 1。
-- **CI 完整性**：`65ffd10` 的 `hardware-test-compile` 需 rerun；最终 HEAD 的 exact-HEAD CI 待核。
+- ~~CI 完整性~~ — **CLEARED（2026-12-10）**：`a164062` exact-HEAD 9/9 success；BMD media runner 的
+  GitHub checkout 间歇超时经网络恢复 + failed-job rerun 通过；后续 push 若再遇 runner 出网失败，
+  先按基础设施问题 rerun，不降级代码门禁。
 
 ## 10. Task Queue
 
