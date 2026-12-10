@@ -301,6 +301,12 @@ enum CompletedStep {
 pub trait SessionStopHook: Send + Sync {
     /// 会话进入 Stopping 时的执行资源收尾；Err 只记录，停止链继续。
     fn on_session_stopping(&self, id: &SessionId) -> Result<(), String>;
+
+    /// 会话**成功**停止 (Released) 后调用；失败/fail-closed 不调用。
+    /// 默认 no-op：只有需要发布健康态的 hook（GStreamer watchdog）覆盖。
+    fn on_session_stopped(&self, _id: &SessionId) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// P0 生产监督接线缝（2026-12-10 复核）: SessionManager 仍是唯一生命周期
@@ -1306,8 +1312,20 @@ impl SessionManager {
         // `set_phase(Stopping → Released)` emitted the single Released event;
         // the old manual `running → released` emit double-decremented
         // active_sessions (2026-12-10 audit).
-        // A2-8-02-E（第八轮 E-5）: 停止完成——移除本 Session 的 hook 条目
-        //（防 Runtime 引用残留; 他 Session 条目不受影响）。
+        // A2-8-02-E（第八轮 E-5）: 停止完成——先通知 hook（健康态只在此刻
+        // 发布，失败停止绝不谎报 Ready），再移除 hook 条目。
+        {
+            let hook = self.stop_hooks.lock().unwrap().get(id).cloned();
+            if let Some(hook) = hook {
+                if let Err(e) = hook.on_session_stopped(id) {
+                    tracing::warn!(
+                        session = %id.0,
+                        error = %e,
+                        "stop hook on_session_stopped 失败; health may lag but stop result is released"
+                    );
+                }
+            }
+        }
         self.stop_hooks.lock().unwrap().remove(id);
         Ok(())
     }
@@ -3548,6 +3566,49 @@ mod tests {
         assert!(
             mgr.claim_output_targets(&b, &[plan]).is_ok(),
             "target is free after owner release"
+        );
+    }
+
+    #[test]
+    fn stop_hook_on_session_stopped_only_after_confirmed_release() {
+        // Health must not be published from on_session_stopping (which runs
+        // before backend.stop). A failed/fail-closed stop keeps it unpublished;
+        // the retry that reaches Released publishes exactly once.
+        struct StoppedSpyHook {
+            stopped: std::sync::atomic::AtomicUsize,
+        }
+        impl SessionStopHook for StoppedSpyHook {
+            fn on_session_stopping(&self, _id: &SessionId) -> Result<(), String> {
+                Ok(())
+            }
+            fn on_session_stopped(&self, _id: &SessionId) -> Result<(), String> {
+                self.stopped.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let devices = mock_devices();
+        let lm: Arc<InMemoryLm> = Arc::new(InMemoryLm::new());
+        let backend = FailingBackend::new(FailAt::StopOnce);
+        let mgr = manager_with(backend, &devices, lm, SessionTuning::default());
+        let sid = mgr.create(intent_for(&devices[0])).expect("create");
+        mgr.start(&sid).expect("start");
+        let spy = Arc::new(StoppedSpyHook {
+            stopped: std::sync::atomic::AtomicUsize::new(0),
+        });
+        mgr.register_stop_hook(&sid, spy.clone());
+
+        mgr.stop(&sid).expect_err("first stop unconfirmed");
+        assert_eq!(
+            spy.stopped.load(Ordering::SeqCst),
+            0,
+            "failed stop must not publish Ready"
+        );
+        mgr.stop(&sid).expect("retry confirms release");
+        assert_eq!(
+            spy.stopped.load(Ordering::SeqCst),
+            1,
+            "confirmed release publishes exactly once"
         );
     }
 

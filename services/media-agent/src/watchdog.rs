@@ -70,11 +70,6 @@ impl IngestWatchdogHandle {
         ) {
             self.supervisor.lock().unwrap().register(self.device_id);
         }
-        // 最后一个 gstreamer 管线注销后 agent 不再采集中；多个会话时由
-        // “仍有其他 health 条目”守卫，避免一个会话 stop 把另一个拉回 Ready。
-        if !crate::pipeline_events::other_health_exists(&self.pipeline) {
-            *self.agent_state.lock().unwrap() = health::AgentState::Ready;
-        }
     }
 }
 
@@ -82,6 +77,15 @@ impl IngestWatchdogHandle {
 impl SessionStopHook for IngestWatchdogHandle {
     fn on_session_stopping(&self, _id: &crate::session::SessionId) -> Result<(), String> {
         self.stop_and_join();
+        Ok(())
+    }
+
+    /// Health is published only after SessionManager confirms Released. A
+    /// failed/fail-closed stop must never report Ready (2026-12-10 audit).
+    fn on_session_stopped(&self, _id: &crate::session::SessionId) -> Result<(), String> {
+        if !crate::pipeline_events::other_health_exists(&self.pipeline) {
+            *self.agent_state.lock().unwrap() = health::AgentState::Ready;
+        }
         Ok(())
     }
 }

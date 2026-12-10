@@ -140,20 +140,43 @@ struct GstInstance {
 #[cfg(feature = "gstreamer-backend")]
 impl GstInstance {
     /// 通知 Bus watch 线程退出并释放 DeckLink 设备 (recover / drop 前置).
-    /// P1-2: `set_state(Null)` 失败意味着设备释放**未被确认**，必须向调用方
-    /// 报告——上层据此保留租约/allocation，绝不放行下一次 Start（双采）。
+    /// P1-2: `set_state(Null)` 失败/异步未收敛意味着设备释放**未被确认**，
+    /// 必须向调用方报告——上层据此保留租约/allocation，绝不放行下一次
+    /// Start（双采）。2026-12-10 audit: `StateChangeReturn::Async` 不是成功；
+    /// 必须先等 `current_state == Null` 再 join bus 线程（否则异步失败无观测面）。
     fn stop(&mut self) -> Result<(), PipelineError> {
+        match self.pipeline.set_state(gstreamer::State::Null) {
+            Ok(gstreamer::StateChangeSuccess::Success) => {}
+            Ok(gstreamer::StateChangeSuccess::Async)
+            | Ok(gstreamer::StateChangeSuccess::NoPreroll) => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let (_, current, _) = self
+                        .pipeline
+                        .state(Some(gstreamer::ClockTime::from_mseconds(50)));
+                    if current == gstreamer::State::Null {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(PipelineError::StopFailed(
+                            "pipeline set_state(Null) 2s 内未到达 Null（设备释放未确认; 保留 instance/health/plan 供重试）"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(PipelineError::StopFailed(format!(
+                    "pipeline set_state(Null) 未确认设备释放: {e}"
+                )));
+            }
+        }
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.pipeline
-            .set_state(gstreamer::State::Null)
-            .map(|_| ())
-            .map_err(|e| {
-                PipelineError::StopFailed(format!("pipeline set_state(Null) 未确认设备释放: {e}"))
-            })
+        Ok(())
     }
 }
 
