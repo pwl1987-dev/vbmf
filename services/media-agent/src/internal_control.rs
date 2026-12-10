@@ -69,6 +69,8 @@ pub struct InternalControlContext {
     /// program_switch 事实回读（Query Plane 通道; None ⇒ 投影块诚实缺席——与
     /// TransportContext 同语义, R60 裁决③）。
     pub switch_readback: Option<Arc<dyn crate::switch_dispatch_plane::SwitchReadbackPlane>>,
+    /// W1 audit: FFmpeg per-handle frame snapshot (same closure as /health).
+    pub ffmpeg_frames: Option<crate::transport::FfmpegFrameSnapshot>,
 }
 
 fn rpc_error(code: i32, message: impl Into<String>) -> Value {
@@ -178,7 +180,11 @@ fn handle_rpc(body: &[u8], ctx: &InternalControlContext) -> (u16, String) {
             rpc_response(id, Ok(val))
         }
         "agent.health" => {
-            let val = crate::transport::health_snapshot_json(&ctx.agent_state, ctx.device_count);
+            let val = crate::transport::health_snapshot_json(
+                &ctx.agent_state,
+                ctx.device_count,
+                ctx.ffmpeg_frames.as_ref().map(|f| f()).unwrap_or_default(),
+            );
             rpc_response(id, Ok(val))
         }
         _ => rpc_response(
@@ -362,6 +368,7 @@ mod tests {
             query: Some(Arc::new(RuntimeQuery::new(mgr.clone()))),
             idem: Some(Arc::new(CommandIdempotency::new(mgr.clone()))),
             switch_readback: None,
+            ffmpeg_frames: None,
         }
     }
 
@@ -542,6 +549,7 @@ mod tests {
             query: None,
             idem: None,
             switch_readback: None,
+            ffmpeg_frames: None,
         };
         let (code, _) = rpc(&c, &query_body());
         assert_eq!(code, 503);

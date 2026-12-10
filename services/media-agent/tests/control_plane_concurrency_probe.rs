@@ -235,6 +235,7 @@ fn server() -> Srv {
         )),
         hls_dir: None,
         switch_readback: Some(plane),
+        ffmpeg_frames: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");

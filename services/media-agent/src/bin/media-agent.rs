@@ -125,6 +125,12 @@ fn main() {
         std::sync::Arc<media_agent::switch_dispatch_plane::RuntimeSwitchPlane>,
     > = None;
 
+    // W1 audit: /health must see FFmpeg pipelines too (they never register
+    // HEALTH_ARCS). Neutral closure; None for GStreamer builds, assigned in the
+    // FFmpeg production branch before internal control/transport start.
+    #[allow(unused_mut)]
+    let mut ffmpeg_frames: Option<media_agent::transport::FfmpegFrameSnapshot> = None;
+
     // Gate 2.6 (CAP-01) — 关键边界澄清 (Phase 0.6 锁死):
     //   * `decklink::start_capture` (IDeckLinkInput) = SDK 能力 / 诊断探针
     //     (Gate 6/7), 验证 SDK 能否打开设备 / callback 是否正常 / 格式是否可读.
@@ -742,6 +748,10 @@ fn main() {
                         world.event_intake.clone(),
                         agent_state.clone(),
                     );
+                    ffmpeg_frames = Some(std::sync::Arc::new({
+                        let fp = ffmpeg_composition.frame_progress.clone();
+                        move || fp.snapshot().into_iter().map(|(h, n)| (h.0, n)).collect()
+                    }));
                     internal_mgr = Some(ffmpeg_composition.manager.clone());
                     tracing::info!(
                         authorized_devices = ffmpeg_composition.authorizations.len(),
@@ -789,6 +799,7 @@ fn main() {
             switch_readback: switch_plane.clone().map(|p| {
                 p as std::sync::Arc<dyn media_agent::switch_dispatch_plane::SwitchReadbackPlane>
             }),
+            ffmpeg_frames: ffmpeg_frames.clone(),
         };
         let rpc_bind = _cfg.rpc_bind.clone();
         std::thread::spawn(move || match std::net::TcpListener::bind(&rpc_bind) {
@@ -826,6 +837,7 @@ fn main() {
         switch_readback: switch_plane.map(|p| {
             p as std::sync::Arc<dyn media_agent::switch_dispatch_plane::SwitchReadbackPlane>
         }),
+        ffmpeg_frames,
     };
 
     std::thread::spawn({
@@ -968,6 +980,12 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
     // /internal/v1/agent JSON-RPC; 默认 rpc_bind=127.0.0.1:50051 回环）。
     // 放在 transport_ctx 构造之前（agent_state 随后被 move）。switch plane
     // 在 network-only 单输入形态保持 None（SwitchProgram 命令面诚实 Rejected）。
+    // W1 audit: FFmpeg network-only lane /health visibility.
+    let ffmpeg_frames: Option<media_agent::transport::FfmpegFrameSnapshot> =
+        Some(std::sync::Arc::new({
+            let fp = composition.frame_progress.clone();
+            move || fp.snapshot().into_iter().map(|(h, n)| (h.0, n)).collect()
+        }));
     {
         let control_ctx = media_agent::internal_control::InternalControlContext {
             events: composition.projection_log.clone(),
@@ -980,6 +998,7 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
                 media_agent::idempotency::CommandIdempotency::new(composition.manager.clone()),
             )),
             switch_readback: None,
+            ffmpeg_frames: ffmpeg_frames.clone(),
         };
         let rpc_bind = network_cfg.rpc_bind.clone();
         std::thread::spawn(move || match std::net::TcpListener::bind(&rpc_bind) {
@@ -1002,6 +1021,7 @@ fn run_network_only_runtime(shutdown: media_agent::shutdown::GracefulShutdown) -
         idem: None,
         hls_dir: None,
         switch_readback: None,
+        ffmpeg_frames,
     };
     let health_bind = network_cfg.health_bind.clone();
     std::thread::spawn(move || match std::net::TcpListener::bind(&health_bind) {

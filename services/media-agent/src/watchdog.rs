@@ -467,6 +467,30 @@ pub enum InputFailureReason {
     CountersFrozen,
     /// 管线上报错误。
     PipelineError,
+    /// 观测面存在但从未产出帧，且 adapter PTS liveness 已判定停滞
+    /// （冷/死输入——不能因为 observed_active 一致就当作 Capturing）。
+    NoSignal,
+}
+
+/// SignalVerified predicate for the group watchdog: switch-state consistency
+/// alone is not media evidence. The active input must have advancing frames
+/// and monotonic PTS (same predicate as the single-input watchdog).
+#[cfg(any(
+    all(test, feature = "mock"),
+    all(feature = "bmd-provider", feature = "gstreamer-backend")
+))]
+fn group_signal_verified_device(folded: &GroupObservation) -> Option<uuid::Uuid> {
+    if !folded.switch_state.consistent {
+        return None;
+    }
+    let active = folded.switch_state.observed_active?;
+    folded
+        .per_input
+        .iter()
+        .any(|f| {
+            f.device_id == active && f.observed && f.advancing && f.pts_monotonic == Some(true)
+        })
+        .then_some(active)
 }
 
 /// 单输入健康事实折叠（事实位非结论位——归因结论属 Custody）。
@@ -553,6 +577,14 @@ pub fn execution_group_observe_fold(tick: &GroupTickInputs) -> GroupObservation 
                     actions.push(GroupAction::ReportInputFailure {
                         device_id: it.device_id,
                         reason: InputFailureReason::PipelineError,
+                    });
+                } else if !had_frames && stalled {
+                    // observed_active consistency is not media evidence: a cold
+                    // or dead input with an expired PTS liveness window must be
+                    // faulted instead of being reported Capturing forever.
+                    actions.push(GroupAction::ReportInputFailure {
+                        device_id: it.device_id,
+                        reason: InputFailureReason::NoSignal,
                     });
                 }
             }
@@ -944,15 +976,16 @@ pub fn spawn_execution_group_watchdog(
                 desired,
             });
             // SignalVerified 闩锁（每设备一次——沿单管线 watchdog 语义）。
-            if folded.switch_state.consistent {
-                if let Some(active) = folded.switch_state.observed_active {
-                    if !signal_latched.contains(&active) {
-                        signal_latched.insert(active);
-                        sink.emit(events::RuntimeEvent::SignalVerified {
-                            device_id: active,
-                            port_id: None,
-                        });
-                    }
+            // observed_active == desired is a *switch-state* fact, not media
+            // evidence: emit only when the active input itself has advancing
+            // frames and monotonic PTS (the same a4/first-frame predicate).
+            if let Some(active) = group_signal_verified_device(&folded) {
+                if !signal_latched.contains(&active) {
+                    signal_latched.insert(active);
+                    sink.emit(events::RuntimeEvent::SignalVerified {
+                        device_id: active,
+                        port_id: None,
+                    });
                 }
             }
             // Observed 确认 → Desired 落定（不发起切换——T10）。
@@ -1212,6 +1245,72 @@ mod group_fold_tests {
                 reason: InputFailureReason::CountersFrozen,
             }],
             "恰好归因 B, A 零动作"
+        );
+    }
+
+    #[test]
+    fn group_fold_rt_01_signal_verified_requires_media_evidence() {
+        // Switch consistency (observed_active == desired) alone must not emit
+        // SignalVerified; advancing frames + monotonic PTS are required.
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let healthy_fold = execution_group_observe_fold(&GroupTickInputs {
+            inputs: vec![healthy(a, 110, 88)],
+            observation: observation(Some(a), Some(a), Some(a), a, b),
+            desired: SwitchDesired::ActiveInput(a),
+        });
+        assert_eq!(
+            group_signal_verified_device(&healthy_fold),
+            Some(a),
+            "advancing + monotonic active input verifies"
+        );
+
+        let cold = InputTick {
+            device_id: a,
+            health: Some(PipelineHealth::default()),
+            prev_video_frames: 0,
+            prev_audio_frames: 0,
+        };
+        let cold_fold = execution_group_observe_fold(&GroupTickInputs {
+            inputs: vec![cold],
+            observation: observation(Some(a), Some(a), Some(a), a, b),
+            desired: SwitchDesired::ActiveInput(a),
+        });
+        assert_eq!(
+            group_signal_verified_device(&cold_fold),
+            None,
+            "consistent switch state with zero frames is not SignalVerified"
+        );
+    }
+
+    #[test]
+    fn group_fold_rt_01_cold_stalled_input_reports_no_signal() {
+        // A cold/dead active input with an expired PTS liveness window must be
+        // reported, not silently treated as Capturing because switch state agrees.
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut obs = observation(Some(a), Some(a), Some(a), a, b);
+        for p in &mut obs.input_pts {
+            if p.device_id == a {
+                p.stalled = true;
+            }
+        }
+        let folded = execution_group_observe_fold(&GroupTickInputs {
+            inputs: vec![InputTick {
+                device_id: a,
+                health: Some(PipelineHealth::default()),
+                prev_video_frames: 0,
+                prev_audio_frames: 0,
+            }],
+            observation: obs,
+            desired: SwitchDesired::ActiveInput(a),
+        });
+        assert_eq!(
+            folded.actions,
+            vec![GroupAction::ReportInputFailure {
+                device_id: a,
+                reason: InputFailureReason::NoSignal,
+            }]
         );
     }
 

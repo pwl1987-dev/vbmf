@@ -64,6 +64,9 @@ impl Drop for ActiveConnGuard {
 /// 固定 128-bit 常量 (8-4-4-4-12 形态, 32 hex 数字)。
 pub const COMMAND_ID_NAMESPACE: Uuid = Uuid::from_u128(0x62b79f8c_1a2e_4c3d_9f0b_5d6e7a8b9c0d);
 
+/// Backend-neutral FFmpeg per-handle frame snapshot (handle, frame= counter).
+pub type FfmpegFrameSnapshot = Arc<dyn Fn() -> Vec<(u64, u64)> + Send + Sync>;
+
 /// Transport 依赖上下文。Query/Command 持 Option (生产路径无 mgr → 503 契约诚实);
 /// events/agent_state/device_count 全路径可用。
 #[derive(Clone)]
@@ -81,6 +84,10 @@ pub struct TransportContext {
     /// dispatch plane 内, 两平面类型级隔离不互通）。None = 无活跃执行
     /// 平面 ⇒ runtime 投影块缺席（诚实缺席, 非 false）。
     pub switch_readback: Option<Arc<dyn crate::switch_dispatch_plane::SwitchReadbackPlane>>,
+    /// W1 audit: FFmpeg lane per-handle frame snapshot (backend-neutral closure;
+    /// the FFmpeg backend never registers HEALTH_ARCS entries). None for
+    /// GStreamer/diagnostic contexts.
+    pub ffmpeg_frames: Option<FfmpegFrameSnapshot>,
 }
 
 /// 请求解析结果 (method, path, body)。
@@ -257,7 +264,11 @@ pub fn map_dispatch(d: &IdempotentDispatch) -> ApiCommandResponse {
 pub fn route(method: &str, path: &str, body: &[u8], ctx: &TransportContext) -> (u16, String) {
     match (method, path) {
         ("GET", "/health") => {
-            let json = health_snapshot_json(&ctx.agent_state, ctx.device_count);
+            let json = health_snapshot_json(
+                &ctx.agent_state,
+                ctx.device_count,
+                ctx.ffmpeg_frames.as_ref().map(|f| f()).unwrap_or_default(),
+            );
             (200, json.to_string())
         }
         ("GET", "/api/v1/runtime") => {
@@ -318,24 +329,42 @@ fn not_available(endpoint: &str) -> (u16, String) {
 pub(crate) fn health_snapshot_json(
     agent_state: &Arc<Mutex<crate::health::AgentState>>,
     device_count: usize,
+    ffmpeg_frames: Vec<(u64, u64)>,
 ) -> serde_json::Value {
     let st = *agent_state.lock().unwrap();
-    let active = crate::pipeline_events::HEALTH_ARCS.lock().unwrap().len();
     let dropped = crate::pipeline::dropped_bus_events();
     // P1-6: per-pipeline observability (drop/clock-lost attribution). Additive
     // wire field; process-wide counters above stay for compatibility.
-    let pipelines: Vec<serde_json::Value> = crate::pipeline_events::per_pipeline_health()
-        .into_iter()
-        .map(|(handle, health)| {
-            serde_json::json!({
-                "handle": handle.0,
-                "dropped_bus_events": health.dropped_bus_events,
-                "clock_lost_events": health.clock_lost_events,
-                "video_frame_count": health.video_frame_count,
-                "audio_frame_count": health.audio_frame_count,
-            })
-        })
-        .collect();
+    let mut pipelines: Vec<serde_json::Value> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for (handle, health) in crate::pipeline_events::per_pipeline_health() {
+        seen.insert(handle.0);
+        pipelines.push(serde_json::json!({
+            "handle": handle.0,
+            "backend": "gstreamer",
+            "dropped_bus_events": health.dropped_bus_events,
+            "clock_lost_events": health.clock_lost_events,
+            "video_frame_count": health.video_frame_count,
+            "audio_frame_count": health.audio_frame_count,
+        }));
+    }
+    // FFmpeg lane: frame= counters are the only per-pipeline observation. Bus
+    // drop/clock-lost are GStreamer-specific metrics; report 0 for FFmpeg and
+    // label the backend so operators do not read them as global truth.
+    for (handle, frames) in ffmpeg_frames {
+        if seen.insert(handle) {
+            pipelines.push(serde_json::json!({
+                "handle": handle,
+                "backend": "ffmpeg",
+                "dropped_bus_events": 0,
+                "clock_lost_events": 0,
+                "video_frame_count": frames,
+                "audio_frame_count": 0,
+                "frames": frames,
+            }));
+        }
+    }
+    let active = pipelines.len();
     serde_json::json!({
         "state": st,
         "devices": device_count,
@@ -763,6 +792,7 @@ mod tests {
             idem: None,
             hls_dir: None,
             switch_readback: None,
+            ffmpeg_frames: None,
         };
         let (code, body) = route("GET", "/health", &[], &ctx);
         assert_eq!(code, 200);
@@ -940,6 +970,7 @@ mod tests {
             idem: None,
             hls_dir: None,
             switch_readback: None,
+            ffmpeg_frames: None,
         };
         // 404 未知。
         let (code, body) = route("GET", "/nope", &[], &ctx);
@@ -995,6 +1026,7 @@ mod tests {
             idem: None,
             hls_dir: None,
             switch_readback: None,
+            ffmpeg_frames: None,
         };
         // 服务端: accept 单连接 → serve_connection (处理完关闭, 无持久连接)。
         let server = std::thread::spawn(move || {
@@ -1020,6 +1052,35 @@ mod tests {
         assert!(v.get("dropped_bus_events").is_some());
         assert!(v.get("clock_lost_events").is_some());
         let _ = server.join();
+    }
+
+    #[test]
+    fn transport_rt_01_health_includes_ffmpeg_pipeline_snapshot() {
+        // FFmpeg pipelines never register HEALTH_ARCS; /health must still show
+        // them (backend label + frame= counter), otherwise active_pipelines=0
+        // while Capturing (3am operator blind spot).
+        let ctx = TransportContext {
+            events: Arc::new(crate::events::RuntimeEventLog::new()),
+            agent_state: Arc::new(Mutex::new(crate::health::AgentState::Capturing)),
+            device_count: 1,
+            query: None,
+            idem: None,
+            hls_dir: None,
+            switch_readback: None,
+            ffmpeg_frames: Some(Arc::new(|| vec![(42u64, 100u64)]) as FfmpegFrameSnapshot),
+        };
+        let (code, body) = route("GET", "/health", &[], &ctx);
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let pipelines = v["pipelines"].as_array().expect("pipelines array");
+        assert!(pipelines
+            .iter()
+            .any(|p| { p["backend"] == "ffmpeg" && p["handle"] == 42 && p["frames"] == 100 }));
+        assert_eq!(
+            v["active_pipelines"].as_u64().unwrap() as usize,
+            pipelines.len(),
+            "active_pipelines counts both backends"
+        );
     }
 
     // ── v0.2 Control Plane Expansion（R60 裁决①③）──────────────────────────
@@ -1139,6 +1200,7 @@ mod tests {
             idem: None,
             hls_dir: None,
             switch_readback: Some(Arc::new(live)),
+            ffmpeg_frames: None,
         };
         let (code, body) = route("GET", "/api/v1/runtime", &[], &ctx);
         assert_eq!(code, 503);

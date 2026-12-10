@@ -886,6 +886,7 @@ pub(crate) fn build_gate_world(
         )),
         hls_dir: None,
         switch_readback: Some(plane),
+        ffmpeg_frames: None,
     };
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,

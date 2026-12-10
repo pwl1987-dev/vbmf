@@ -45,6 +45,20 @@ impl FrameProgressRegistry {
             .unwrap_or(0)
     }
 
+    /// Deterministic snapshot for the health surface (FFmpeg lane has no
+    /// HEALTH_ARCS entries; without this /health shows active_pipelines=0).
+    pub fn snapshot(&self) -> Vec<(PipelineHandle, u64)> {
+        let mut out: Vec<(PipelineHandle, u64)> = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(handle, counter)| (*handle, counter.load(Ordering::SeqCst)))
+            .collect();
+        out.sort_by_key(|(handle, _)| handle.0);
+        out
+    }
+
     /// Stop removed the pipeline: drop its counter.
     pub(crate) fn remove(&self, handle: &PipelineHandle) {
         self.entries.lock().unwrap().remove(handle);
@@ -53,5 +67,24 @@ impl FrameProgressRegistry {
     #[cfg(test)]
     pub(crate) fn set_for_test(&self, handle: PipelineHandle, frames: u64) {
         self.entry(handle).store(frames, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_progress_snapshot_is_sorted_and_tracks_removal() {
+        let registry = FrameProgressRegistry::new();
+        registry.set_for_test(PipelineHandle(2), 20);
+        registry.set_for_test(PipelineHandle(1), 10);
+        assert_eq!(
+            registry.snapshot(),
+            vec![(PipelineHandle(1), 10), (PipelineHandle(2), 20)]
+        );
+        registry.remove(&PipelineHandle(1));
+        assert_eq!(registry.snapshot(), vec![(PipelineHandle(2), 20)]);
+        assert_eq!(registry.frames(&PipelineHandle(1)), 0);
     }
 }
