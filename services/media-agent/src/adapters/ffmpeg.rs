@@ -1664,6 +1664,91 @@ mod tests {
         backend.stop(&handle).expect("real ffmpeg stop");
     }
 
+    #[test]
+    #[ignore = "requires a real ffmpeg binary with libx264/aac; run on BMD"]
+    fn ffmpeg_rt_01_real_hls_continuity_across_recover() {
+        // P1-5 regression lock (real binary): recover must continue segment
+        // numbering (start_number from disk max), mark the generation boundary
+        // with EXT-X-DISCONTINUITY, never overwrite old segments, and keep the
+        // playlist live (omit_endlist).
+        let dir = std::env::temp_dir().join(format!(
+            "vbmf-hls-real-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_str().expect("utf8 temp dir").to_string();
+        let max_segment = || -> u64 {
+            std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str()?;
+                    let digits = name.strip_prefix("seg")?.strip_suffix(".ts")?;
+                    digits.parse::<u64>().ok()
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let wait_max_above = |target: u64| -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                if max_segment() > target {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            false
+        };
+
+        let mut plan = PipelinePlan::self_test();
+        plan.outputs = vec![output_plan(OutputKind::Hls, &dir_str)];
+        let backend = FFmpegBackend::new();
+        let handle = backend.instantiate(&plan).unwrap();
+        backend.start(&handle).expect("generation 1 start");
+        assert!(wait_max_above(0), "generation 1 must produce segments");
+        let first_max = max_segment();
+
+        backend.recover(&handle).expect("generation 2 recover");
+        assert!(
+            wait_max_above(first_max),
+            "generation 2 must exceed the previous max (start_number continuity)"
+        );
+        backend.stop(&handle).expect("stop generation 2");
+
+        let playlist =
+            std::fs::read_to_string(dir.join("index.m3u8")).expect("read playlist after recover");
+        assert!(playlist.contains("#EXTM3U"));
+        assert!(
+            !playlist.contains("EXT-X-ENDLIST"),
+            "live semantics: omit_endlist keeps the playlist appendable"
+        );
+        assert!(
+            playlist.contains("EXT-X-DISCONTINUITY"),
+            "generation boundary must be marked: {playlist}"
+        );
+        let indices: Vec<u64> = playlist
+            .lines()
+            .filter_map(|line| {
+                let name = line.trim();
+                let digits = name.strip_prefix("seg")?.strip_suffix(".ts")?;
+                digits.parse().ok()
+            })
+            .collect();
+        assert!(
+            indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "playlist segment order must be strictly increasing: {indices:?}"
+        );
+        assert!(
+            *indices.last().expect("playlist has segments") > first_max,
+            "new generation segments must be visible in the playlist"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "bmd-provider")]
     #[test]
     #[ignore = "requires BMD hardware + real ffmpeg + authorized manifest"]
