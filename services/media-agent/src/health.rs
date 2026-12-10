@@ -109,7 +109,8 @@ impl HealthFold {
 /// - `PipelineFault{retryable:false}` / `HardwareFault` → Degraded (等待 escalate 决策);
 /// - `SessionFailed` / `AmbiguousIdentity` → Degraded;
 /// - `ResourceReservationExpired` → Degraded (资源面运维可见降级);
-/// - `SessionCreated` → active_sessions+1 (态不变);
+/// - `SessionCreated` → active_sessions+1; 从空闲进入（active==0）时重置为
+///   Starting（新监督代际，对应 `Supervisor::register` 清旧预算；P0-4）;
 /// - `SessionStateChanged{to:"Released"}` → active_sessions-1; 归零且无更高级 pending → Ready (重置边);
 /// - `SessionStateChanged{to:"Running"}` → Starting 候选（2026-12-10 复核：
 ///   管线启动 ≠ 采到有效信号；absence-of-evidence 不得派生 Capturing）;
@@ -146,6 +147,15 @@ pub fn reduce(state: &HealthFold, events: &[RuntimeEvent]) -> HealthFold {
                 }
             }
             RuntimeEvent::SessionCreated { .. } => {
+                // P0-4 (2026-12-10): 会话从空闲进入 = 新监督代际。SessionManager
+                // create 会为新 owner `Supervisor::register`（清除旧 attempts/
+                // ManualRequired），全局 reducer 必须对应重置观测态——否则一次
+                // ManualRequired 会永久压住后续所有会话（gstreamer watchdog 以
+                // 每会话 bootstrap Starting/1 天然满足此语义）。
+                // 已有其它活跃会话时不重置（多会话诊断面语义保持）。
+                if fold.active_sessions == 0 {
+                    fold.agent = AgentState::Starting;
+                }
                 fold.active_sessions += 1;
             }
             RuntimeEvent::SessionStateChanged { to, .. } => match to.as_str() {
@@ -312,6 +322,29 @@ mod tests {
         );
         assert_eq!(out.active_sessions, 0);
         assert_eq!(out.agent, AgentState::Ready);
+    }
+
+    #[test]
+    fn session_created_from_idle_starts_a_new_observation_epoch() {
+        // P0-4: 全局 reducer 跨会话持久；从空闲进入首个会话必须清除上一代
+        // 的 ManualRequired/Degraded（Supervisor::register 已为新 owner 清预算）。
+        let sid = Uuid::new_v4();
+        let out = reduce(
+            &fold(AgentState::ManualRequired, 0),
+            &[RuntimeEvent::SessionCreated { session_id: sid }],
+        );
+        assert_eq!(out.agent, AgentState::Starting);
+        assert_eq!(out.active_sessions, 1);
+
+        // 已有其它活跃会话时不重置（多会话不得被新会话洗白 ManualRequired）。
+        let out2 = reduce(
+            &fold(AgentState::ManualRequired, 1),
+            &[RuntimeEvent::SessionCreated {
+                session_id: Uuid::new_v4(),
+            }],
+        );
+        assert_eq!(out2.agent, AgentState::ManualRequired);
+        assert_eq!(out2.active_sessions, 2);
     }
 
     #[test]

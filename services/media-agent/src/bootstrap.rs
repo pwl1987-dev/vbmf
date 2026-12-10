@@ -311,6 +311,11 @@ pub struct FfmpegNetworkComposition {
     /// Startup-loaded, D5-verified binding — the sole Network authorization
     /// truth for this manager (plan D3/D11).
     pub binding: Arc<crate::network_binding::NetworkSourceBinding>,
+    /// P0-4: 组合根事件分流 sink（HLS 证据探针 emit SignalVerified 用）。
+    pub event_sink: Arc<dyn RuntimeEventSink>,
+    /// P0-4: internal 平面唯一 drain 边界（network-only 没有 watchdog，
+    /// 由 agent_health reducer 消费；不得再加第二消费者）。
+    pub event_intake: Arc<std::sync::Mutex<crate::event_intake::InternalEventIntake>>,
 }
 
 /// Build the production network-only composition from configuration.
@@ -361,6 +366,10 @@ pub fn build_ffmpeg_network_only_composition_with(
         projection_log.clone(),
         internal_log.clone(),
     ));
+    // P0-4: network-only 没有 ingest watchdog，reducer 是本平面唯一 intake 消费者。
+    let event_intake = Arc::new(std::sync::Mutex::new(
+        crate::event_intake::InternalEventIntake::new(internal_log.clone()),
+    ));
     let lease_manager = Arc::new(InMemoryLeaseManager::new());
     let supervisor = Arc::new(std::sync::Mutex::new(Supervisor::new(
         crate::supervisor::RestartPolicy::default(),
@@ -394,7 +403,7 @@ pub fn build_ffmpeg_network_only_composition_with(
             lease_renew_window: config.lease_renew_window,
             ..crate::session::SessionTuning::default()
         },
-        event_sink,
+        event_sink.clone(),
     ));
 
     Ok(FfmpegNetworkComposition {
@@ -406,6 +415,8 @@ pub fn build_ffmpeg_network_only_composition_with(
         resources: Arc::new(resources),
         projection_log,
         binding,
+        event_sink,
+        event_intake,
     })
 }
 
