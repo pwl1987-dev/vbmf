@@ -83,10 +83,7 @@ fn device_lease_owner(session: &MediaSession, device_id: Uuid) -> Result<String,
         .ok_or_else(|| format!("no device lease recorded for {device_id}"))
 }
 
-#[cfg(any(
-    all(feature = "bmd-provider", feature = "gstreamer-backend"),
-    feature = "ffmpeg-backend"
-))]
+#[cfg(feature = "ffmpeg-backend")]
 fn network_lease_owner(
     session: &MediaSession,
     source_id: crate::source::NetworkSourceId,

@@ -663,6 +663,15 @@ pub(crate) fn src_props(
                 .into(),
         ));
     }
+    // MEDIA-RT-01 SelfTest: canonical plan 的硬件无关路径。GStreamer 后端
+    // 用 lavfi 源（与 FFmpeg 后端 SelfTest 语义对齐），使 gstreamer 测试/
+    // 诊断可在无 DeckLink 的机器上运行。
+    if matches!(plan.source, SourcePlan::SelfTest) {
+        return Ok((
+            "videotestsrc is-live=true pattern=smpte".to_string(),
+            "audiotestsrc is-live=true wave=sine".to_string(),
+        ));
+    }
     let device_id = plan.source.device_id().ok_or_else(|| {
         PipelineError::IdentityUnresolved("source plan has no hardware device identity".into())
     })?;
@@ -1523,6 +1532,15 @@ mod tests {
             !v.contains("connection"),
             "Unknown 不得显式 connection: {v}"
         );
+    }
+
+    #[test]
+    fn src_props_self_test_uses_lavfi_sources() {
+        let plan = PipelinePlan::self_test();
+        let (v, a) = src_props(&plan, &std::collections::HashMap::new())
+            .expect("SelfTest 不需要硬件 binding");
+        assert!(v.contains("videotestsrc"), "video={v}");
+        assert!(a.contains("audiotestsrc"), "audio={a}");
     }
 
     #[test]

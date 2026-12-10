@@ -518,6 +518,12 @@ jobs:
       - name: build --features bmd,gstreamer
         if: runner.environment == 'self-hosted' && steps.scope.outputs.media_scope == 'true'
         run: cargo build --features bmd,gstreamer
+      # 2026-12-10 (W0-CODE-03): the gstreamer test target was uncompilable since
+      # SessionInput.source_ref landed. It now compiles and runs against SelfTest
+      # sources (videotestsrc/audiotestsrc) — no DeckLink, no production media.
+      - name: test --features bmd,gstreamer (SelfTest sources; no DeckLink)
+        if: runner.environment == 'self-hosted' && steps.scope.outputs.media_scope == 'true'
+        run: cargo test --lib --features bmd,gstreamer -- --test-threads=4
       # CARGO_TARGET_DIR redirect moves the binary outside the checkout and
       # upload-artifact v4 rejects '..' in path patterns — stage a copy into
       # the workspace first (P2-E3 D5 pattern).

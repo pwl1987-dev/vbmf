@@ -525,17 +525,17 @@ impl MediaBackend for GStreamerPipelineController {
     }
 }
 
-// A2-8-02-I 第三十四轮终裁: Diagnostic Runtime Fault Injection——同一
-// concrete controller 的第四 trait view（仅诊断消费, 禁入 MediaBackend
-// 冻结 SPI）。注入"运行故障"非"生命周期终止": 真实执行面停流
+// A2-8-02-I 第三十四轮终裁: Diagnostic Runtime Fault Injection——controller
+// 的诊断注入固有方法（仅诊断消费, 禁入 MediaBackend 冻结 SPI）。
+// 注入"运行故障"非"生命周期终止": 真实执行面停流
 // （set_state(Paused)——源/分支停止产出 buffer, frames/PTS 冻结,
 // liveness 窗口自然过期）而 instances/HEALTH_ARCS 登记**保持**; 随后
 // `MediaBackend::recover(handle)` 即为生产行为（同 handle 原 plan 重建）。
 // 红线: 不注销 handle（那是 stop 的 P0-2 终态语义）; 不合成 Bus Error
 // 事件（Observation Fact ≠ Synthetic Event——只作用于实际执行面）。
 #[cfg(feature = "gstreamer-backend")]
-impl crate::contracts::diagnostic::DiagnosticFaultInjection for GStreamerPipelineController {
-    fn inject_runtime_stall(&self, handle: &PipelineHandle) -> Result<(), String> {
+impl GStreamerPipelineController {
+    pub fn inject_runtime_stall(&self, handle: &PipelineHandle) -> Result<(), String> {
         let guard = self.instances.lock().unwrap();
         let inst = guard
             .get(handle)
@@ -1333,7 +1333,6 @@ mod media_tap_tests {
 mod diagnostic_tests {
     use super::*;
     use crate::contracts::backend::MediaBackend;
-    use crate::contracts::diagnostic::DiagnosticFaultInjection;
     use crate::pipeline::PipelinePlan;
 
     fn started() -> (GStreamerPipelineController, PipelineHandle) {
@@ -1478,7 +1477,6 @@ mod e4_anatomy_tests {
 mod rh_bus_isolation_tests {
     use super::*;
     use crate::contracts::backend::MediaBackend;
-    use crate::contracts::diagnostic::DiagnosticFaultInjection;
     use crate::pipeline::PipelinePlan;
     use crate::pipeline_events::ingest_anatomy_snapshot;
     use std::time::{Duration, Instant};

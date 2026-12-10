@@ -896,7 +896,7 @@ pub fn run(
     // 只打证据行, 不改判据——由后续观测自然 FAIL。
     let inject_stall = |h: &crate::pipeline::PipelineHandle| match diag.as_ref() {
         Some(d) => {
-            if let Err(e) = d.inject_runtime_stall(h) {
+            if let Err(e) = d(h) {
                 println!("=== A2-8 L5 diagnostic inject 失败: {e} ===");
             }
         }

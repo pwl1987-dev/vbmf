@@ -276,6 +276,12 @@ impl AdapterRegistry {
                     runtime_bindings,
                 ),
             );
+            // 第四 view：诊断注入闭包（vendor-neutral；仅 gate/诊断消费）。
+            // 同源同一 controller；生产路径零消费。
+            let diagnostic: DiagnosticFaultInjector = {
+                let controller = controller.clone();
+                Arc::new(move |handle| controller.inject_runtime_stall(handle))
+            };
             Ok(MediaAdapterBundle {
                 backend: controller.clone(),
                 media_tap: Some(controller.clone()),
@@ -283,7 +289,7 @@ impl AdapterRegistry {
                 // A2-8-02-I 第三十四轮: 第四 view——Diagnostic Runtime Fault
                 // Injection（仅诊断消费; 同源同一 controller, 不构成第二
                 // ownership 面）。生产路径零消费。
-                diagnostic: Some(controller),
+                diagnostic: Some(diagnostic),
             })
         }
     }
@@ -297,11 +303,18 @@ pub struct MediaAdapterBundle {
     /// A2-8-02-G/H: 桥观测 view（第三 trait view——同源同一 concrete
     /// controller; pad probe 实测, 与 tap 簿记分层）。
     pub bridge_observation: Option<Arc<dyn crate::contracts::media_tap::BridgeObservationPort>>,
-    /// A2-8-02-I 第三十四轮: 诊断故障注入 view（第四 trait view——同源
-    /// 同一 concrete controller; **仅诊断消费**（Gate L5）, 生产路径零
-    /// 消费, 禁入 MediaBackend 冻结 SPI。Mock 分支=None 诚实缺席）。
-    pub diagnostic: Option<Arc<dyn crate::contracts::diagnostic::DiagnosticFaultInjection>>,
+    /// A2-8-02-I 第三十四轮: 诊断故障注入 view（第四 view——中性闭包；
+    /// **仅诊断消费**（Gate L5）, 生产路径零消费, 禁入 MediaBackend 冻结 SPI。
+    /// Mock 分支=None 诚实缺席）。
+    pub diagnostic: Option<DiagnosticFaultInjector>,
 }
+
+/// 诊断运行故障注入面：`handle -> Result`。闭包由组合根绑定到唯一
+/// `GStreamerPipelineController` 的 `inject_runtime_stall`；gate 层不接触
+/// vendor 类型，也不形成第二个 controller ownership 面。
+#[cfg(all(feature = "bmd-provider", feature = "gstreamer-backend"))]
+pub type DiagnosticFaultInjector =
+    Arc<dyn Fn(&crate::pipeline::PipelineHandle) -> Result<(), String> + Send + Sync>;
 
 #[cfg(test)]
 mod tests {
@@ -402,10 +415,12 @@ mod tests {
             vec![
                 SessionInput {
                     device_id: a,
+                    source_ref: crate::source::SourceRef::Device(a),
                     handle: h1,
                 },
                 SessionInput {
                     device_id: b,
+                    source_ref: crate::source::SourceRef::Device(b),
                     handle: h2,
                 },
             ],
@@ -479,10 +494,12 @@ mod tests {
         let inputs = vec![
             SessionInput {
                 device_id: a,
+                source_ref: crate::source::SourceRef::Device(a),
                 handle: h1,
             },
             SessionInput {
                 device_id: b,
+                source_ref: crate::source::SourceRef::Device(b),
                 handle: h2,
             },
         ];

@@ -1050,6 +1050,10 @@ impl GStreamerSwitchAdapter {
     /// 桥（intervideosrc/interaudiosrc 消费 MediaTap channel——
     /// F-03/F-04; channel 经 `tap_channel` 唯一约定从 DeviceId 派生）。
     /// 返回 (pipeline, video_selector, audio_selector)。
+    ///
+    /// 9 个参数是 program 物化的显式上下文（handle/mode/devices/active/
+    /// timeline/sink/fences），拆 struct 只会增加一次搬运；保留 allow。
+    #[allow(clippy::too_many_arguments)]
     fn build_program_pipeline(
         handle: PipelineHandle,
         mode: SwitchMaterialization,
@@ -1873,6 +1877,29 @@ mod tests {
         let _ = adapter.observe(graph);
     }
 
+    /// input-selector 的 active-pad 于下一缓冲生效（帧边界对齐），因此
+    /// set_active 返回后立即读属性会与 streaming 线程竞争。测试用有界
+    /// 轮询收敛，而不是把"下一帧前"的旧值当失败（生产 switch 契约不变）。
+    fn wait_video_plane(
+        adapter: &GStreamerSwitchAdapter,
+        graph: &PipelineHandle,
+        expected: &str,
+        timeout_ms: u64,
+    ) -> Option<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let plane = {
+                let graphs = adapter.graphs.lock().unwrap();
+                let sg = graphs.get(graph).unwrap();
+                SwitchGraph::observed_plane(&sg.video_selector)
+            };
+            if plane.as_deref() == Some(expected) || std::time::Instant::now() >= deadline {
+                return plane;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn switch_graph_rt_01_real_program_graph_switch() {
         let a = Uuid::new_v4();
@@ -1994,7 +2021,7 @@ mod tests {
     fn switch_graph_rf_master_01_requires_explicit_normalize_plan() {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let mut g = group(a, b);
+        let g = group(a, b);
         let adapter = GStreamerSwitchAdapter::simulation();
         let graph = adapter.build_program_graph(&g).expect("program graph");
         adapter.start_program(&graph).expect("program 启动");
@@ -2037,7 +2064,7 @@ mod tests {
             },
         }))
         .expect("Normalize target");
-        let mut g = group(a, b);
+        let g = group(a, b);
         let adapter = GStreamerSwitchAdapter::simulation_with_normalize(plan);
         let graph = adapter.build_program_graph(&g).expect("program graph");
         adapter.start_program(&graph).expect("program 启动");
@@ -3654,10 +3681,12 @@ mod tests {
             vec![
                 SessionInput {
                     device_id: a,
+                    source_ref: crate::source::SourceRef::Device(a),
                     handle: h1,
                 },
                 SessionInput {
                     device_id: b,
+                    source_ref: crate::source::SourceRef::Device(b),
                     handle: h2,
                 },
             ],
@@ -3804,10 +3833,12 @@ mod tests {
                     vec![
                         SessionInput {
                             device_id: a,
+                            source_ref: crate::source::SourceRef::Device(a),
                             handle: h1,
                         },
                         SessionInput {
                             device_id: b,
+                            source_ref: crate::source::SourceRef::Device(b),
                             handle: h2,
                         },
                     ],
@@ -3895,10 +3926,12 @@ mod tests {
             vec![
                 SessionInput {
                     device_id: a,
+                    source_ref: crate::source::SourceRef::Device(a),
                     handle: h1,
                 },
                 SessionInput {
                     device_id: b,
+                    source_ref: crate::source::SourceRef::Device(b),
                     handle: h2,
                 },
             ],
@@ -4155,10 +4188,12 @@ mod tests {
             vec![
                 SessionInput {
                     device_id: a,
+                    source_ref: crate::source::SourceRef::Device(a),
                     handle: h1,
                 },
                 SessionInput {
                     device_id: b,
+                    source_ref: crate::source::SourceRef::Device(b),
                     handle: h2,
                 },
             ],
@@ -4355,15 +4390,11 @@ mod tests {
         // 半切无残留）。注: audio 为注入 stand-in, 其 active-pad 在 NULL 态
         // 不保证可读, 双平面一致恢复由 bookkeeping（active/epoch 未动）+
         // video 实读联合证明。
-        let video_plane = {
-            let graphs = adapter.graphs.lock().unwrap();
-            let sg = graphs.get(&graph).unwrap();
-            SwitchGraph::observed_plane(&sg.video_selector)
-        };
+        let video_plane = wait_video_plane(&adapter, &graph, "sink_0", 1000);
         assert_eq!(
             video_plane.as_deref(),
             Some("sink_0"),
-            "video 已回滚至 A pad（无半切残留）"
+            "video 已回滚至 A pad（无半切残留；有界等待下一缓冲生效）"
         );
         let _ = adapter.stop_program(&graph);
     }
