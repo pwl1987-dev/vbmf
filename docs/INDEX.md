@@ -1,7 +1,7 @@
 # VBMF 文档索引（docs/INDEX.md）
 
 > 本文件只做**导航**，不改任何文档语义。更新规则：新增/归档文档时在此登记一行即可。
-> 实时任务状态唯一入口 = `.project/STATE.md` §4–§5（用 `scripts/agent/state-scope.sh 4-5` 读取，勿通读整份）。
+> 实时任务状态唯一入口 = `.project/STATE.md` §3–§4（用 `scripts/agent/state-scope.sh 3-4` 读取，勿通读整份）。`current-work.yaml` 已于 2026-12-10 退役。
 > 冲突时权威顺序按 `AGENTS.md`：用户最新指令 → 冻结 Architecture/Contract/ADR → `.project/STATE.md` → live `main` → 代码/测试/CI/BMD 证据 → 历史文档。
 
 ---
@@ -10,8 +10,7 @@
 
 | 文档 | 地位 | 状态 |
 |---|---|---|
-| `.project/current-work.yaml` | 当前任务快照 | 动态 |
-| `.project/STATE.md`（§4–§5） | 完整任务队列 + §3 历史 ledger | 动态（全文 2089 行，勿通读） |
+| `.project/STATE.md`（§1–§11） | **唯一**动态状态：Phase / Task / HEAD / Authority / Verification / Risks / Debt / Queue / Handoff | 动态（冷启动读 §3–§4；历史 ledger 在 `git show c9f84dc:.project/STATE.md`） |
 | `AGENTS.md` | 智能体宪章 | 冻结 |
 | `docs/agent-toolchain.md` | 命令与验证 SoR | 维护中 |
 | `docs/cursor-setup.md` | Cursor 配置 | 维护中 |

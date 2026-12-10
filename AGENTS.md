@@ -2,14 +2,14 @@
 
 [`CLAUDE.md`](CLAUDE.md) 仅指向本文。命令/验证按需 → [`docs/agent-toolchain.md`](docs/agent-toolchain.md)。Cursor 配置 → [`docs/cursor-setup.md`](docs/cursor-setup.md)。
 
-**Authority**：[`.project/current-work.yaml`](.project/current-work.yaml)（当前任务快照）+ [`.project/STATE.md`](.project/STATE.md)（完整队列与 §3 ledger，**冷启动只读 §4–§5 + 相关 Work Packet**）+ 冻结 `docs/architecture/` / Contract / ADR。`.cursorignore` 已降索引；勿用 README/Roadmap/旧聊天推断完成度。
+**Authority**：[`.project/STATE.md`](.project/STATE.md)（**唯一**动态状态权威；冷启动只读 §3–§4 + 相关 Work Packet）+ 冻结 `docs/architecture/` / Contract / ADR。`current-work.yaml` 已退役（旧快照：`git show c9f84dc:.project/current-work.yaml`）。`.cursorignore` 已降索引；勿用 README/Roadmap/旧聊天推断完成度。
 
-**当前（摘要）**：PR-STAB-01 **STABILITY VERIFIED**（v3 阶梯 2h/8h/24h 三档全 PASS；绑定 exact Runtime `8b68f7b4` / binary `c569aca7` / Desktop Video `16.5a1` / kernel `7.0.0-44-generic`——**任一项变更即失效，须重走 2h 起步 ladder**）；PR-STAB 与 WCO-01 两组 commit 已落 main；**RD-01A Runtime 实施仍冻结**。唯一下一步 = owner 拍板（`evidence/**/*.json` 窄例外 / BMD 冻结 clone 两验收配置处置 / RD-01A 解冻）。细节以 `current-work.yaml` 为准。
+**当前（摘要 2026-12-10）**：五个 hardening PR（#122/#123/#125/#126/#127）已合并入 `main`，HEAD `c9f84dc`，exact-HEAD CI 9/9 green。PR-STAB-01 的 2h/8h/24h PASS **只绑定** Runtime `8b68f7b4` / binary `c569aca7` / Desktop Video `16.5a1` / kernel `7.0.0-44-generic`；`main` 已前进 37 commits（其中 15 个 runtime commit）⇒ **当前 main 不是 stability verified**，重跑须从 2h 起步。BMD 生产仍是 `0.1.0-885b766` + Control Plane source `8b68f7b4`，当前 main 未部署。Wave 0 队列见 STATE §10；RD-01A 不在本轮。
 
 ## 动手前
 
 1. `git fetch`，对齐 `origin/main`（live HEAD 优先于聊天记忆）。
-2. 读 **current-work** + STATE **§4–§5**（非整份 STATE）。
+2. 读 STATE **§3–§4**（`scripts/agent/state-scope.sh 3-4`；不要读已退役的 current-work）。
 3. 打开任务相关 frozen Authority → **先看代码**再改。
 4. **单 Work Packet、单 Writer**；无平行 STATUS/TODO/HANDOFF。
 

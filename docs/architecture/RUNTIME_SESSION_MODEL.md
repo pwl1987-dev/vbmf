@@ -1,6 +1,6 @@
 # RUNTIME_SESSION_MODEL（Canonical Session 模型契约）
 
-> 状态：CONTRACT = FROZEN；IMPLEMENTATION = NOT_STARTED；VERIFICATION = NOT_VERIFIED；GATE = PENDING（Phase 0.6, P0）
+> 状态：CONTRACT = FROZEN；IMPLEMENTATION = IMPLEMENTED（`session.rs::SessionPhase` / `SessionManager`；2026-12-10 code-to-contract reconciliation）· VERIFICATION = LAB_VERIFIED（软件/模拟回归；BMD evidence 只绑定各自 exact commit，不跨 commit 继承）· GATE = PENDING（Phase 0.6 P0 总门禁）
 > 来源：Portability PRD #15, #21, #56；澄清问题点 (b)(d)
 > 关联：`CANONICAL_MEDIA_MODEL.md`、`RUNTIME_BINDING_MODEL.md`、`IMPLEMENTATION_ADDENDUM.md`
 
@@ -17,7 +17,7 @@ Session 是 Canonical 运行时组合单位，持有 Video/Audio/Metadata Graph 
 - `graphs: [CanonicalGraph]`（Video/Audio/Metadata 各自独立，不合并业务 Graph，#55）
 - `bindings: [RuntimeBindingRef]`
 - `lease: LeaseRef`
-- `state: RELEASED → RESERVED → RUNNING → PAUSED → RELEASING`（防非法：RELEASED→RUNNING 必须拒绝，#114）
+- `state: SessionPhase` — canonical 生命周期 = `Requested → Provisioning → Binding → Leased → Starting → Running → Stopping → Released`；诊断/失败态 = `ProvisioningFailed / BindingFailed / StartFailed / Degraded / Recovery / Terminated`（实现枚举：`services/media-agent/src/session.rs::SessionPhase`）。防非法：未 `Requested` 的 Session 不得直接 `Running`；`can_transition_to()` 白名单 fail-closed。2026-12-10 reconciliation：旧五态表述 `RELEASED → RESERVED → RUNNING → PAUSED → RELEASING` 已废止，以本节与 §4.1 为准。
 - `ownership`：仅明确边界（V0.2 已定义语义不变；Phase 0.6 仅 additive 明确，**不引入新业务语义**，澄清 #159 d）
 
 ### 4.1 Session Ownership（Creator / Owner / Terminator）

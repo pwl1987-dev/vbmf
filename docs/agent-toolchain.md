@@ -19,7 +19,7 @@
 
 | 场景 | 命令 | 效果 |
 | --- | --- | --- |
-| 读 STATE 指定章节 | `scripts/agent/state-scope.sh 4-5` | §4–§5 ≈ 28KB；整份 STATE = 361KB，勿整读 |
+| 读 STATE 指定章节 | `scripts/agent/state-scope.sh 3-4` | §3–§4 ≈ 当前任务 + 下一任务；整份 STATE 已压缩为 11 节，仍勿整读历史 ledger |
 | Rust 门禁（输出过滤） | `scripts/agent/cargo-check.sh test\|clippy\|fmt` | `cargo test` 28.8KB → 1.2KB（丢 `test ... ok` 噪声行，保留失败详情与 `test result:` 摘要） |
 
 - `state-scope.sh` 支持 `N` / `N-M` / `all`；`all` 仅在 Work Packet 明确要求时使用。

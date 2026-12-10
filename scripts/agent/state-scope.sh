@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 按章节提取 .project/STATE.md，避免冷启动通读整份（361KB / 2089 行，§3 为历史 ledger）。
+# 按章节提取 .project/STATE.md（11 节压缩态；历史 ledger 在 git history）。
 #
 # 用法:
-#   scripts/agent/state-scope.sh            # 默认 4-5（Current Task + Next Task）
-#   scripts/agent/state-scope.sh 1-2        # Repository Authority + Current Phase
+#   scripts/agent/state-scope.sh            # 默认 3-4（Current Task + Next Task）
+#   scripts/agent/state-scope.sh 1-2        # Current Phase + Last Completed
 #   scripts/agent/state-scope.sh 7          # 单节
 #   scripts/agent/state-scope.sh all        # 逃生舱：整份（仅在 Work Packet 明确要求时）
 #
@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 STATE="$ROOT/.project/STATE.md"
-scope="${1:-4-5}"
+scope="${1:-3-4}"
 
 if [[ ! -f "$STATE" ]]; then
   echo "state-scope: missing $STATE" >&2

@@ -7,8 +7,7 @@ VBMF 已按 **newsreview 同构** 做 Cursor 专项优化：短宪章 + 任务�
 | 文件 | 作用 |
 | --- | --- |
 | [`AGENTS.md`](../AGENTS.md) | 短宪章（每轮 Agent 上下文） |
-| [`.project/current-work.yaml`](../.project/current-work.yaml) | 当前任务快照（对齐 STATE §4–§5） |
-| [`.project/STATE.md`](../.project/STATE.md) | 完整动态 Authority + §3 历史 ledger |
+| [`.project/STATE.md`](../.project/STATE.md) | **唯一**动态 Authority（§1–§11；冷启动读 §3–§4） |
 | [`docs/agent-toolchain.md`](agent-toolchain.md) | 命令与验证（按需读） |
 | [`.cursorignore`](../.cursorignore) | 排除 Comet 归档、superpowers、evidence 等大目录 |
 | [`.cursor/rules/`](../.cursor/rules/) | 改 Runtime / TS 面 / CI 时才附加的规则 |
@@ -24,7 +23,7 @@ VBMF 已按 **newsreview 同构** 做 Cursor 专项优化：短宪章 + 任务�
 
 ## 聊天习惯（省 token）
 
-- 查「现在该干什么」：先 `@.project/current-work.yaml`，再按需 `@.project/STATE.md` §4–§5。
+- 查「现在该干什么」：`@.project/STATE.md` §3–§4（`current-work.yaml` 已退役）。
 - 不要通读 STATE §3 完成史；不要 `@Codebase` 扫 `evidence/` 或 `docs/comet/`。
 - 跑验证：让 Agent 读 `docs/agent-toolchain.md`。
 - CodeGraph：有 `.codegraph/` 时优先 MCP/`codegraph explore`（见 `.cursor/rules/codegraph.mdc`）。

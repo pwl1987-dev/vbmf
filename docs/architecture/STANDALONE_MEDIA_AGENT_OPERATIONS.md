@@ -6,19 +6,20 @@
 
 ---
 
-## 1. `/health` 契约（as-is，零变化）
+## 1. `/health` 契约（原五字段冻结 + additive `pipelines` 快照）
 
-`transport.rs::route`（`("GET", "/health")`）固定返回 **HTTP 200** + 五字段 JSON：
+`transport.rs::route`（`("GET", "/health")`）固定返回 **HTTP 200**；原五字段保持不变，2026-12-10（#127）新增 **additive** `pipelines` 数组：
 
 ```json
-{"state":"<AgentState>","devices":<usize>,"active_pipelines":<usize>,"dropped_bus_events":<u64>,"clock_lost_events":<u64>}
+{"state":"<AgentState>","devices":<usize>,"active_pipelines":<usize>,"dropped_bus_events":<u64>,"clock_lost_events":<u64>,"pipelines":[{"handle":<u64>,"dropped_bus_events":<u64>,"clock_lost_events":<u64>,"video_frame_count":<u64>,"audio_frame_count":<u64>}]}
 ```
 
 - `state` = `AgentState`（`health.rs`，serde 默认 PascalCase 序列化：`Starting`/`Ready`/`Capturing`/`Degraded`/`Restarting`/`Backoff`/`Escalated`/`ManualRequired`）。
 - `devices` = TransportContext 注入的 device_count（Network-only 恒 0；Device 模式为 discovery 计数）。
-- `active_pipelines` = `pipeline_events::HEALTH_ARCS` 长度；`dropped_bus_events`/`clock_lost_events` = pipeline 观测计数器。
+- `active_pipelines` = `pipeline_events::HEALTH_ARCS` 长度；`dropped_bus_events`/`clock_lost_events` = 进程级合计（保留以兼容旧消费者）。
+- `pipelines` = **per-pipeline 归因**（#127）：每个活跃 handle 的 `dropped_bus_events`/`clock_lost_events`/`video_frame_count`/`audio_frame_count`；无活跃管线时为空数组。排障以本数组为准，进程级合计只作总览。
 - 监听：`Config::health_bind`，默认 `127.0.0.1:8080`，`MEDIA_AGENT_HEALTH_BIND` 覆盖；仅内网/回环，生产暴露必须经反向代理 + 认证（用户 §二十二 P1 Security）。
-- **wire shape 冻结（P0.7C-8）**：SE-01C 未新增 `/ready`、`/live`，未改字段/casing。未来若需独立 readiness endpoint，必须先过 EXTERNAL_API_CONTRACT review。
+- **wire shape 冻结（P0.7C-8）**：原五字段名/casing 不变；`pipelines` 是向后兼容的 additive 字段（忽略未知字段的 JSON 客户端不受影响）。未新增 `/ready`、`/live`；未来若需独立 readiness endpoint 或删除/重命名既有字段，必须先过 EXTERNAL_API_CONTRACT review。
 - 诚实披露：health 线程 `TcpListener::bind` 失败仅 `tracing::error!` 记日志、进程继续运行（`media-agent.rs` health thread）——即 **liveness 探测失败 ≠ 进程死亡**；运维判断需结合 systemd 主进程状态。
 
 ## 2. Liveness / Readiness 语义
@@ -33,7 +34,7 @@
 |---|---|---|---|---|---|
 | `Starting` | 是 | **否** | 是（构造期真实置位：`bootstrap::build()` / network-only 入口） | 组合根构造中（discovery/manifest/租约装配） | 等待；超时按 unit 配置判启动失败 |
 | `Ready` | 是 | **是** | 是（bin 装配完成显式晋升；会话归零重置边回落） | 构造完成、零活跃会话、可受命 | ready=true；正常路由新工作 |
-| `Capturing` | 是 | **是** | Device 命令服务路径可达（`SessionStateChanged→Running`/`SignalVerified`/`recovered` 派生） | 在播/在采，正常服务态 | ready=true（这是正常 on-air 态） |
+| `Capturing` | 是 | **是** | Device 命令服务路径可达：`SignalVerified`（首帧 + PTS 单调）或 FFmpeg output evidence probe（HLS ≥2 新分片 / `-progress frame=` ≥阈值，owner-gated）发 `SignalVerified`；`recovered` 且 active_sessions>0 回落 Capturing。**`SessionStateChanged→Running` 只进 `Starting`，不单独派生 Capturing**（2026-12-10 健康诚实性修复） | 在播/在采，正常服务态 | ready=true（这是正常 on-air 态） |
 | `Degraded` | 是 | **否** | Device 命令服务路径可达（`PipelineFault`/`HardwareFault`/`SessionFailed`/`AmbiguousIdentity`/`ResourceReservationExpired` 经 `spawn_ingest_watchdog` 折叠） | 存在未复位故障（恢复排程或待 escalate），存量会话可能仍在跑 | ready=false（新工作别路由进来）；告警；等 `recovered`/会话归零回落 |
 | `Restarting` | 是 | **否** | **当前无生产者**（冻结词表在册；`begin_restart` 不发事件，`health.rs` 头部登记） | 预留：恢复执行中 | ready=false；等待，不需要人工 |
 | `Backoff` | 是 | **否** | **当前无生产者**（同上登记） | 预留：重启退避窗口 | ready=false；等待退避窗结束 |
@@ -48,8 +49,9 @@
 
 ### 2.3 按启动路径的可达性（如实）
 
-- **Network-only production**（`MEDIA_AGENT_NETWORK_BINDING`）：`state` 现实现仅 `Starting`→`Ready`（bin 直接管理；`projection_log` 上**尚未接线** fold 消费者，网络源故障的 Degraded 派生属后续 watchdog 演进项，与 `health.rs` 登记一致）。ready 判定不受影响：`Ready` 即 ready。
-- **Device production**（gstreamer-backend 命令服务路径）：`spawn_ingest_watchdog`/`spawn_execution_group_watchdog` 以当前 `agent_state` 为初值折叠事件流并写回——`Ready`/`Capturing`/`Degraded`/`ManualRequired` 真实可达。
+- **Network-only production**（`MEDIA_AGENT_NETWORK_BINDING`）：baseline 为 `Starting`→`Ready`；2026-12-10（P0-4）起同一 `agent_health::spawn_agent_state_reducer` 消费 internal 事件面，RTMP recovery / `SignalVerified` 等事件可派生 `Capturing`/`Degraded`/`ManualRequired`。无事件时保持 `Ready`。
+- **Device production（gstreamer-backend）**：`spawn_ingest_watchdog`/`spawn_execution_group_watchdog` 以当前 `agent_state` 为初值折叠事件流并写回——`Ready`/`Capturing`/`Degraded`/`ManualRequired` 真实可达。
+- **Device production（ffmpeg-backend）**：无 ingest watchdog；`agent_health::spawn_agent_state_reducer` 作为**单一全局** reducer 每 200ms drain `InternalEventIntake`，按同一 `health::reduce` 折叠（`SessionCreated` 从 idle 开启新观察 epoch）。
 
 ## 3. 退出码契约
 
