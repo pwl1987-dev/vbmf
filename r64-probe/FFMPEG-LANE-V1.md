@@ -173,6 +173,13 @@ bash run-long-ffmpeg-v1.sh cont-24h     # 资格档：同一 session 持续 8640
 smoke 规则同 v3：仅容忍 `ff2_rss_bounded`；verdict `SMOKE_PASS_NOT_QUALIFICATION`。
 连续资格档 target ≥ 7200s（analyzer 拒绝更短的非 smoke 档）。
 
+连续档证据集说明：`samples.csv`（间隔行）、`continuity-events.jsonl`（空=通过）、
+`cont-start/stop-response.json`、`ff-observations.csv` + `ff-children.csv`、
+`latencies.txt`、`events.txt`（每 20 间隔≈10min 稀疏投影）、`ff-postrun*.json`。
+driver 共享脚手架可能留下**空** `start/stop-responses.jsonl`、`replays.jsonl`
+（churn 档专用文件；连续档 analyzer 不读它们，`sha256s.txt` 也不含）——属预期，
+不是证据缺失。
+
 ## 8. 长稳结果与 STABILITY VERIFIED 的关系
 
 - churn 阶梯 PASS（2h→8h→24h）+ cont-24h PASS ⇒ 生产 FFmpeg release binary 的
