@@ -57,3 +57,32 @@
 ## 授权边界
 
 无生产窗口授权。候选仅构建冻结；不得替换 `/opt/vbmf/current`、不得停止/重启生产服务、不得抢占 DeckLink。
+
+## 2026-12-11 W2-BMD-01 preflight addendum
+
+- **源归档**：CANDIDATE 原记录 `3410d7e780…b4c5` 的归档文件未在 BMD/本机保留；已从 exact
+  commit `fc7abfa` 重新 `git archive` 为
+  `/home/lytv/vbmf-candidates/fc7abfa/vbmf-fc7abfa.tar.gz`
+  （sha256 `bbd0deb7dbf092d2c4845f724e48fa62c5d7d07838fc869267ef1d9c64b23d8f`，
+  embedded commit `fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac`）。解包 1,925 文件与 BMD
+  候选源码树逐文件 sha256 一致；从该树独立重建 release binary 得到与冻结值完全相同的
+  `e2f88617…ee958b`。部署记录必须使用 `bbd0deb7…`，不得伪造原哈希。
+- **gates binary**：`bmd,ffmpeg-backend,gates` release
+  `/home/lytv/vbmf-candidate-target-fc7abfa/release/media-agent-gates`
+  sha256 `8e2736d0670f15147826327715fc1433baf93b63a57857470d927d2634f9fa6f`。
+- **Control Plane / Web Console 候选制品**（exact source `fc7abfa`）：
+  Fastify `sha256:f1efe8d7a27413cc876b82bc8dad3ed5993242225337eee0b7ae9501e2719961`；
+  Web `sha256:c42cbc68c119d1729b1e57581bf7cf7eda81c5dfa18d5db7b427c6da3a14bd24`。
+  生产当前仍为 Fastify `3ff36ebb…` / Web `9103b513…`（未替换）。
+- **工具链差异**：BMD 候选构建/验证使用 Rust `1.98.0`；CI runner Authority 为 `1.98.1`
+  （`CI_RUNNER_STRATEGY.md` §15.7），仓库无 `rust-toolchain.toml`。未擅自重建；候选身份
+  绑定 `1.98.0`。
+- **v3 lane 冲突**：`r64-probe/run-long-v3.sh` 固定 `bmd,gstreamer` debug + diagnostic
+  auto-start，无法绑定本候选的 `bmd,ffmpeg-backend` release binary。GStreamer v3 结果
+  不得扩展为 FFmpeg 生产 binary 的稳定性证据；长稳启动前须 owner 裁决 lane。
+- **无硬件 runtime smoke（2026-12-11）**：候选 release network-only 启动/停止 PASS；
+  gates RTMP source/recovery/teardown PASS；隔离 Fastify+Web+DB+候选 agent 的
+  start→RTMP→HLS→Capturing→stop→released 旅程 PASS。**DeckLink 未打开、未占用**。
+- 详见 `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/PREFLIGHT.md` 与
+  `WINDOW-PLAN.md`。
+

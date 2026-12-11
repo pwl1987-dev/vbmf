@@ -13,16 +13,19 @@
 
 ## 1. Current Phase
 
-**W2 生产资格认证前风险收口已完成软件面；BMD 资格认证候选冻结，部署/长稳仍待 owner 窗口。**
+**W2 软件面已收口；W2-BMD-01 预检完成，BMD 实机窗口等待 owner 裁决与授权。**
 
 - 产品定位不变：Broadcast Runtime / Fabric；standalone first；与 `media-digital-*` compatible, not dependent；
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
-- 本轮 owner 指令（2026-12-10）：W2 优先收口生产生命周期、资源所有权、故障恢复、状态真实性；单 Writer；
-  `main` 唯一开发主线；禁止 force push / 历史重写 / 新建临时开发分支。
-- 已完成：`W0-AUTHORITY-01`、`W0-CODE-01..04`、`W0-AUDIT-01`、`W1-AUDIT-01`、W2 六个 packet。
-- 当前候选：exact commit `fc7abfa`，软件门禁/回归通过，BMD 候选 binary 已构建冻结（未部署）。
-- 下一步：`W2-BMD-01` 需 BMD 独占窗口与受保护输出基线；未获窗口前不停止/重启生产、不改 harness 口径。
-- RD-01A 功能实现不在本轮队列；改 frozen Contract 须 assigned packet + owner/协调者审查。
+- 本轮 owner 指令（2026-12-11）：W2-BMD-01 实机资格认证与生产就绪收口；不新建 W3/扩张性工作包；
+  单 Writer；`main` 唯一开发主线；未授权前不停止/重启生产、不占用 DeckLink、不替换生产制品。
+- 已完成：`W0-AUTHORITY-01`、`W0-CODE-01..04`、`W0-AUDIT-01`、`W1-AUDIT-01`、W2 六个 packet、
+  W2-BMD-01 预检（制品复算、无硬件隔离冒烟、生产只读盘点、窗口清单）。
+- 当前候选：exact source `fc7abfa`；release binary `e2f88617…958b`（可复现）；gates `8e2736d0…`；
+  可部署归档 `bbd0deb7…`；候选 Fastify/Web 镜像已构建但未部署。
+- **阻塞**：PR-STAB-01 v3 只绑定 `bmd,gstreamer` diagnostic binary，不能绑定生产
+  `bmd,ffmpeg-backend` release `e2f88617` ⇒ 长稳 lane 需 owner 裁决（D1）。另有控制面部署范围（D2）、
+  Rust 1.98.0/1.98.1 差异（D3）、Web Console 凭据（D5）等待决。
 - 不自行宣称 COMPLETE / stability verified；BMD 证据必须绑定 exact commit / binary / Desktop Video / kernel。
 
 ## 2. Last Completed
@@ -63,8 +66,10 @@
 | 2026-12-10 | `W2-EVENT-01a` health 行身份 | 修 `(backend, handle)` 去重：GStreamer 与 FFmpeg 数字 handle 相同时不再丢 FFmpeg 行。`c6c3bca` |
 | 2026-12-10 | `W2-BOUND-01` retired 有界 | stop 的 retired tombstone 仅在无 in-flight recover 且 plan 已移除时回收（RecoverGuard drop + stop 末尾）；unknown stop 不再制造永久 tombstone；20 次 create/stop churn 后 retired/recover_plans/instances/recovering 全空。`89016d9` |
 | 2026-12-10 | `W2-CI-01` 文档门禁复活 | 从 PR #116 提取仍有效的 anchor/link/FI-08/09 规格修复；`check_docs.py` 全量 PASS（PyYAML 6.0.2，G-DOC-READY）；`requirements-docs.txt` 精确钉版；`doc-consistency` workflow（非 required）跑全量；required `v3-harness-tooling` 增零依赖 links/numbers 门禁。未恢复 PR #116 的旧 STATE/STABILITY 声明。`e960db5` |
-| 2026-12-10 | `W2-CANDIDATE` 资格认证候选冻结 | exact commit `fc7abfa`；release `bmd,ffmpeg-backend` binary sha256 `e2f88617…958b`；源归档 sha256 `3410d7e7…b4c5`；记录 Rust 1.98.0 / DV 16.5a1 / kernel 7.0.0-44 / machine-id；生产回滚 `0.1.0-885b766`（binary `564a6d95…`）。**未部署、未占 DeckLink、未跑长稳**。见 `evidence/bmd-10.30.15.10/2026-12-10-w2-candidate/CANDIDATE.md` |
+| 2026-12-10 | `W2-CANDIDATE` 资格认证候选冻结 | exact commit `fc7abfa`；release `bmd,ffmpeg-backend` binary sha256 `e2f88617…958b`；源归档 sha256 `3410d7e7…b4c5`（原文件未保留；预检重建 `bbd0deb7…`）；记录 Rust 1.98.0 / DV 16.5a1 / kernel 7.0.0-44 / machine-id；生产回滚 `0.1.0-885b766`（binary `564a6d95…`）。**未部署、未占 DeckLink、未跑长稳**。见 `evidence/bmd-10.30.15.10/2026-12-10-w2-candidate/CANDIDATE.md` |
 | 2026-12-10 | `W2-AUDIT-02` 独立复审修复 | spawn 失败只重建 BrokenPipe spawner（不再误杀全部 FFmpeg 子进程）；GStreamer bus thread join 有界 2s（失败保留实例）；gates 补全局 reducer（E2 不假失败）；nil 身份故障保留 supervisor fallback；事件订阅队列有界 4096 + drop 计数；canceled start 补 Releasing→Released 粗态；required docs 门禁增 FI-id 覆盖；FI 范围/清单补齐。`0736961` `95b89e1` `7a04d4e` `fc7abfa` |
+| 2026-12-11 | `W2-BMD-01` 预检 | 候选源码归档原文件缺失 → 从 exact commit 重建 `bbd0deb7…`（1,925 文件逐文件与 BMD 树一致，embedded `fc7abfa…`）；release binary 独立重建仍为 `e2f88617…`（可复现）；gates `8e2736d0…`；回滚 `0.1.0-885b766`/`564a6d95…` 完整。生产只读盘点：agent PID 1089012、`/health Ready devices=3 active_pipelines=0`、无设备 fd/媒体子进程；控制面 `8b68f7b4` + 2 ops 修改，DB 17.11、命令全 terminal、无活跃会话。无硬件隔离冒烟：network-only 启停、RTMP source/recovery/teardown、隔离 Fastify+Web+DB+候选 agent 的 start→RTMP→HLS→Capturing→stop→released 全 PASS。候选 Fastify/Web 镜像已构建未部署。发现 v3 GStreamer-vs-FFmpeg lane 冲突（见 §8/§9）。`PREFLIGHT.md`/`WINDOW-PLAN.md` |
+
 
 ### 历史基线（不得继承为当前验收）
 
@@ -76,44 +81,59 @@
 
 ## 3. Current Task
 
-**W2 软件整改已收口（6 packets）；资格认证候选冻结于 `fc7abfa`；BMD 部署/长稳待窗口。**
+**W2-BMD-01 预检完成；实机窗口未授权，长稳 lane 待 owner 裁决。**
 
-W2 覆盖：FFmpeg 子进程生命周期、Starting 取消/有界等待、tick/start 预留竞态、GStreamer 多会话事件身份、
-retired 有界、health 后端身份、文档门禁。新增关键测试：
-- 真实 internal RPC → Start → 连接线程退出后 ffmpeg 存活并推进帧；真实 recover 代际重置。
-- agent SIGTERM/SIGKILL/SIGABRT 后无 ffmpeg 孤儿（BMD loopback probe）。
-- Starting 超时/取消/迟到成功/重复 stop/慢启动 tick 的确定性 mock 测试。
-- 双 GStreamer SelfTest 会话：A 故障不触发 B、停 A 后 B 继续、迟到 A 事件不归因 B。
-- retired churn 20 次后集合为空。
+已核验：
+- local = origin/main = GitHub live `92adad9`；工作树 clean；candidate code `fc7abfa`，产品代码与 main 零差异。
+- 候选 release binary `e2f88617…` 从 exact 源码树独立重建可复现；gates `8e2736d0…`；
+  源归档原文件缺失，已重建 `bbd0deb7…` 且内容逐文件一致。
+- BMD 生产 agent `0.1.0-885b766` PID 1089012，`/health Ready devices=3 active_pipelines=0`，
+  无 `/dev/blackmagic` fd、无 ffmpeg/gst 子进程；控制面/DB 无活跃命令/会话。
+- 无硬件隔离冒烟全部 PASS：network-only 启停、RTMP source/recovery/teardown、
+  隔离 Fastify+Web+DB+候选 agent 的 start→RTMP→HLS→Capturing→SignalVerified→stop→released。
+- 候选 Fastify `f1efe8d7…` / Web `c42cbc68…` 镜像已构建；生产仍为旧 Fastify/Web 镜像。
 
-**未修 / 残余（见 §8/§9）**：fail-closed stop 无 force-release（backend 永久 hung 时只能重启 agent）；
-GStreamer HLS start-number / operator stop ENDLIST；control-plane 仍非 required context；
-`start_timeout` 仅覆盖 backend.start（materialize/instantiate 为进程内快速路径）；PR #116 分支仍 parked。
+未执行 / 阻塞：
+- **F1（Critical）**：v3 runner 固定 `bmd,gstreamer` debug + diagnostic auto-start，不能绑定生产
+  `bmd,ffmpeg-backend` release `e2f88617`；GStreamer v3 不得扩为 FFmpeg 生产 binary 稳定性证据。
+- **F2**：候选控制面/Web 未部署；窗口是否替换需 D2。
+- **F3**：BMD Rust 1.98.0 vs CI runner Authority 1.98.1；未擅自重建。
+- **F5**：生产有 4 auth user/0 session；Web Console 浏览器旅程需 owner 提供一次性凭据或授权临时测试身份。
+- 真实 DeckLink/SDI、protected output、回滚演练、2h/8h/24h 均未执行。
+- **F8**：`Degraded` 在最后一会话释放后保持（现有单测有意如此），与 ops 文档“会话归零回落”措辞冲突；
+  未改代码，待 owner 裁决。
 
-**验收**：每包独立 commit/push；BMD 软件矩阵 + `--ignored` 真实 FFmpeg 回归；exact-HEAD CI 以最新 HEAD 为准（见 §7）。
+**验收**：每包独立 commit/push；BMD 软件矩阵 + 无硬件隔离证据已入
+`evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/`；exact-HEAD CI 以最新 HEAD 为准（见 §7）。
+
 
 ## 4. Next Task
 
-1. `W2-BMD-01`（**BLOCKED / DEFERRED**）：BMD exact-commit `fc7abfa` 部署 + 2h → 8h → 24h 重新资格认证。
-   前置：owner 批准独占窗口；停止/隔离生产 agent（当前占用 8080）；重建 `PROTECTED_PID` 输出基线；
-   绑定新四元组（commit/binary/Desktop Video/kernel）。未获窗口前不启动。候选与回滚制品见
-   `evidence/bmd-10.30.15.10/2026-12-10-w2-candidate/CANDIDATE.md`。
-2. 残余架构裁决（需 owner/协调者）：fail-closed stop 的受控 force-release（禁止危险 API）、
-   GStreamer HLS 连续性（自定义 playlist publisher 或统一 FFmpeg lane）、ENDLIST 语义。
-3. 文档门禁：全量 `doc-consistency` 仍非 required；是否升格为 required context 由 owner 决定。
-   PR #116 parked 分支保留，不合并/不改写。
-4. control-plane 已连续 exact-HEAD success；是否加入 required contexts 由 owner 按分支保护流程决定。
+1. **owner 裁决 D1（长稳 lane）**：v3 只能认证 `bmd,gstreamer` diagnostic lane；若目标是生产
+   `e2f88617` FFmpeg release，必须先批准/建设 FFmpeg lane 长稳验收工具。裁决前不得启动 2h/8h/24h。
+2. **owner 裁决 D2（控制面部署范围）**：第一窗口只替换 media-agent（推荐），或同时替换候选
+   Fastify/Web（需镜像回滚 + DB 兼容验证；候选 DB 无新 migration）。
+3. **owner 裁决 D3（Rust 1.98.0/1.98.1）**：接受 BMD 1.98.0 候选，或要求 1.98.1 重建并重走软件矩阵。
+4. **owner 裁决 D5（Web Console 认证）**：提供一次性 operator API key/session，或授权窗口内创建
+   临时 test identity（事后撤销）。
+5. D1–D5 解决后，按 `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/WINDOW-PLAN.md`
+   执行：备份 → 停生产 → protected output 重建 → 候选部署/provenance → 短程实机 → 回滚演练 →
+   （按 D1）长稳 → 恢复/报告。
+6. 残余架构裁决不变：受控 force-release、GStreamer HLS start-number/ENDLIST、control-plane/
+   doc-consistency required 升格、PR #116 parked。未获窗口前不启动。
+
 
 ## 5. Canonical HEAD
 
-- 写入时 live `main` = `efbccf2`（W2 软件收口 + 最终 CI 记录）；candidate code = `fc7abfa`；
-  本轮代码起点 `9fffc42` 前的 `b0dbe22`；W1 起点 `c9f84dc`。
-- 本 STATE 所在 commit 以 `git log -1 -- .project/STATE.md` 为准；不在文件内硬编码自引用 SHA。
+- 预检写入时 live `main` = `92adad9`（W2 最终 CI 记录）；candidate code = `fc7abfa`；
+  本轮 W2-BMD-01 预检证据/STATE 为一个 docs-only 收尾 commit（以 `git log -1 -- .project/STATE.md` 为准）。
+- 本轮代码起点 `9fffc42` 前的 `b0dbe22`；W1 起点 `c9f84dc`。
 - 工作树：干净（PR #116 旧改动在 `stash@{0}` 与远端分支双份保全）。
 - required contexts（分支保护实际值，8 个）：`rust-format`、`rust-test-matrix`、`rust-clippy`、
   `hardware-test-compile`、`architecture-portability`、`gstreamer-build`、`session-lifecycle`、
   `v3-harness-tooling`。`control-plane` 会跑但当前不阻塞合并；`doc-consistency` 为新增非 required lane。
   无 required PR review；`enforce_admins=false`；direct push 技术上允许，但 push 前必须本地验证、push 后必须核对 exact-HEAD CI。
+
 
 ## 6. Current Authority
 
@@ -121,16 +141,22 @@ GStreamer HLS start-number / operator stop ENDLIST；control-plane 仍非 requir
 - 设计 Authority：冻结 `docs/architecture/`（V0.2 / Contract / ADR）、`docs/architecture/DOCUMENT_STATUS_MODEL.md`。
   文档与代码冲突时，先按代码取证并回改文档；改 frozen Contract 须 assigned packet + 协调者审查。
 - 动态 Authority：本文件。`AGENTS.md` 只保留入口/纪律；`current-work.yaml` 已退役。
-- BMD：`lytv@10.30.15.10`；生产 standalone agent = `/opt/vbmf/current`（`0.1.0-885b766`，2026-09-29 安装）；
-  Control Plane = docker compose `/home/lytv/main-20261124`（HEAD `8b68f7b4`），`ops-*` 容器 healthy。
-  当前 `/health` = `Ready`、devices=3、active_pipelines=0；无 ffmpeg/gst 子进程 ⇒ DeckLink 当前未被生产占用。
-- 验证环境：BMD `/home/lytv/vbmf-check/media-agent`（源码副本，非 git）；
+- BMD：`lytv@10.30.15.10`；生产 standalone agent = `/opt/vbmf/current`（`0.1.0-885b766`，
+  PID 1089012，2026-09-29 安装）；Control Plane = docker compose `/home/lytv/main-20261124`
+  （HEAD `8b68f7b4` + 2 个本地 ops 修改），`ops-*` 容器 healthy。当前 `/health` = `Ready`、
+  devices=3、active_pipelines=0；无 ffmpeg/gst 子进程、无 `/dev/blackmagic` fd
+  ⇒ DeckLink 当前未被生产占用。控制面 DB：17.11、11 条 command 全 terminal、4 auth user、0 session。
+- 验证环境：BMD `/home/lytv/vbmf-check/media-agent`（源码副本，非 git；预检后已恢复 candidate 版本）；
   `CARGO_HOME=/home/lytv/.cargo`、`RUSTUP_HOME=/home/lytv/.rustup`。macOS 不能完整编译 BMD/GStreamer 组合。
-- W2 候选：源码 `git archive fc7abfa` → `/home/lytv/vbmf-candidate-fc7abfa`；release binary 保留在
-  `/home/lytv/vbmf-candidates/fc7abfa/bin/media-agent`（未安装、未替换 `/opt/vbmf/current`）。
+- W2 候选：源码 `git archive fc7abfa` → `/home/lytv/vbmf-candidate-fc7abfa`；可部署归档
+  `/home/lytv/vbmf-candidates/fc7abfa/vbmf-fc7abfa.tar.gz`（sha256 `bbd0deb7…`，embedded
+  `fc7abfa…`）；release binary `/home/lytv/vbmf-candidates/fc7abfa/bin/media-agent`
+  （`e2f88617…`，未安装、未替换 `/opt/vbmf/current`）；gates `8e2736d0…`；候选 Fastify
+  `f1efe8d7…` / Web `c42cbc68…`（未部署）。原始归档 `3410d7e7…` 文件未保留，已由内容/构建复现验证。
 - Writer：本会话 = 唯一活跃 Writer。证据：无其他 git worktree；PR #116 自 2026-11-28 起无更新；
-  工作树文件 mtime 停在 2026-11-27/28；BMD 无构建/媒体子进程。PR #116 属 parked artifact，不视为 Writer；
-  不合并、不关闭、不改写其分支。
+  BMD 无活跃 VBMF 构建/媒体子进程；`/opt/vbmf-dev/repo` 与 `main-20261124` 的本地修改为历史 ops 保育，
+  预检未触碰。PR #116 属 parked artifact，不视为 Writer；不合并、不关闭、不改写其分支。
+
 
 ## 7. Verification Level
 
@@ -140,68 +166,96 @@ GStreamer HLS start-number / operator stop ENDLIST；control-plane 仍非 requir
 | 验证面 | 当前结论 | 边界 / 证据 |
 |---|---|---|
 | 代码实现 | `fc7abfa` 含 Wave 0 + W1 + W2 | 见 §2 提交链 |
-| 软件验证 | PASS（变更范围内） | BMD check clone：mock 591 / ffmpeg 416（2 ignored real-binary）/ gstreamer 419 / clippy mock+ffmpeg+bmd+gstreamer / fmt / ARCH gate；真实 FFmpeg lifecycle ignored test PASS；双 GStreamer SelfTest 隔离 PASS；gates 371；docs 全量 PASS |
-| GitHub CI | PASS @ exact final HEAD `efbccf2`（candidate code `fc7abfa`） | media-agent 7 job + `v3-harness-tooling` + `control-plane` + `doc-consistency` 全 success（10/10） |
-| BMD Runtime（当前 main） | **NOT DEPLOYED / 长稳 DEFERRED** | 生产 agent 仍是 `0.1.0-885b766`；候选 `fc7abfa` 仅构建冻结。v3 ladder 需独占 BMD：8080 被生产占用、`PROTECTED_PID=992634` 已不存在 ⇒ **verification deferred** |
-| DeckLink 硬件（当前 main） | **NOT EXERCISED** | 未跑 live smoke；旧 RF-FF / RF-SRC hardware evidence 只绑定当时 exact commit，不继承 |
-| 长期稳定性（当前 main） | **NOT VERIFIED** | PR-STAB-01 只绑定 `8b68f7b4` / `c569aca7` / DV `16.5a1` / kernel `7.0.0-44-generic`；main 已前进 ⇒ 绑定失效 |
-| PR-STAB-01 历史 | 2h/8h/24h 全 PASS（历史事实） | 不得表述为“当前 main 稳定”；重跑必须从 2h 起步，禁止缩短/替代 |
+| 软件验证 | PASS（候选变更范围 + 可复现构建） | BMD：mock 591 / ffmpeg 416（2 ignored）/ gstreamer 419；clippy/fmt/ARCH/gates；真实 FFmpeg lifecycle；双 GStreamer SelfTest；docs 全量。release binary 从 exact 源码独立重建 = `e2f88617…` 字节相同。 |
+| GitHub CI | PASS @ `92adad9`（candidate code `fc7abfa`） | media-agent 7 + `v3-harness-tooling` + `control-plane` + `doc-consistency` = 10/10；预检 docs commit 推送后另行核对 |
+| BMD Runtime（当前候选） | **NO-HARDWARE SMOKE PASS / NOT DEPLOYED** | 候选 release network-only 启停、gates RTMP source/recovery/teardown、隔离 Fastify+Web+DB+agent 的 start→RTMP→HLS→Capturing→stop→released 全 PASS；生产仍 `0.1.0-885b766` |
+| DeckLink 硬件（当前候选） | **NOT_RUN** | 未打开设备、未接真实 SDI、未重建 protected output；旧 hardware evidence 不继承 |
+| 长期稳定性（当前候选） | **NOT_VERIFIED** | v3 2h/8h/24h 未跑；且 v3 只绑定 `bmd,gstreamer` diagnostic，不能绑定生产 `e2f88617` FFmpeg release（F1） |
+| PR-STAB-01 历史 | 2h/8h/24h 全 PASS（历史事实） | 只绑定 `8b68f7b4` / `c569aca7`（`bmd,gstreamer` debug）/ DV `16.5a1` / kernel `7.0.0-44`；不得表述为当前候选稳定 |
+
 
 CI 事实记录：
-- `efbccf2`（W2 最终 HEAD，candidate code `fc7abfa`）：media-agent CI 7/7 job success
+- `92adad9`（W2 最终 HEAD，candidate code `fc7abfa`）：media-agent CI 7/7 job success
   + `v3-harness-tooling` success + `control-plane` success + `doc-consistency` success（10/10）。
-- `e960db5`（W2 初版收口）：media-agent CI 7/7 job success（rust-format / gstreamer-build /
-  rust-clippy / session-lifecycle / rust-test-matrix / architecture-portability / hardware-test-compile）
-  + `v3-harness-tooling` success（含新增零依赖 docs links/numbers 步骤）+ `control-plane` success +
-  `doc-consistency` success（PyYAML 6.0.2 全量 docs gate）。合计 10/10。
+- W2-BMD-01 预检证据/STATE 为 docs-only commit；推送后必须核对 exact-HEAD CI（预期 10/10）。
+- `efbccf2`（W2 收口）：同上 10/10；`e960db5`（W2 初版收口）：10/10。
 - 历史：`3f9b45a`、`53e9a48`、`6959f73`、`a6485b4`、`a164062` 各自 exact-HEAD 9/9 success；
   `65ffd10` 的 gstreamer-build 曾在 `actions/checkout` 因 BMD runner 访问 GitHub 超时失败
   （GnuTLS recv error -110 / curl 28，构建未开始），属基础设施失败。
 
+
 补充事实：
 - 历史 RSS 根因 = 闭源 Blackmagic Desktop Video SDK 每帧泄漏（≈16.3 B/帧），DV `16.5a1` 把 live 斜率
   `+5.97MB/h → +0.066MB/h`（24h 终段）。这是历史结论，当前 main 未重跑。
-- `Starting` 不可 stop、fail-closed stop 无 force-release、GStreamer hlssink2 无 start-number、
-  operator stop 不写 ENDLIST：均为已登记缺口，见 §8/§9。
+- `Starting` 取消/有界等待已由 W2-LIFECYCLE-01 修复；剩余缺口 = fail-closed stop 无 force-release、
+  GStreamer hlssink2 无 start-number、operator stop 不写 ENDLIST：见 §8/§9。
+
 
 ## 8. Risks / Blockers
 
-1. **稳定性绑定已失效（最高）**：当前 main（`efbccf2`，code `fc7abfa`）不能引用 PR-STAB-01 PASS；候选冻结后必须
-   走 exact-commit 2h → 8h → 24h ladder。禁止用旧证据/短跑/循环加速替代。
-2. **BMD 生产漂移 / 窗口**：生产 agent `0.1.0-885b766` + Control Plane source `8b68f7b4` ≠ 候选 `fc7abfa`。
-   部署候选必须按 PR-01B provenance 六环链；当前 v3 ladder **DEFERRED**（8080 占用、protected
-   device-2 PID 992634 不存在）。需 owner 批准窗口 + 重建保护基线。
-3. **fail-closed stop 无 force-release**：backend.stop 永久不可确认时只能重启 agent/人工介入；
-   受控 force-release API 属产品/安全决策（本轮明确不新增危险 API）。
-4. **backend.start 永久 hung**：`start_timeout` 有界返回并登记 `StopPending`，资源保持在 Starting；
-   但 materialize/instantiate 仍为进程内同步快速路径。若 backend.start 永不返回，停止无法完成，
-   需 agent 重启（不释放资源给新会话）。
-5. **GStreamer HLS 连续性缺口**：hlssink2（1.28.2）无 start-number；生产 HLS lane 已走 FFmpeg。
-6. **operator stop 不写 ENDLIST**：live 语义如此；回放/VOD 场景需显式产品决策。
-7. **Control Plane 不在 required context**：`control-plane` CI 已连续 exact-HEAD success，但当前不阻塞合并；
-   required 化需 owner 分支保护变更。
-8. **全量 doc-consistency 不在 required context**：required `v3-harness-tooling` 只跑零依赖
-   links/numbers；完整 Phase 0.6/G-DOC-READY 门禁依赖钉版 PyYAML，在非 required lane。
-9. **PR #116 parked**：已提取仍有效的 anchor/link/FI 修复；分支保留、不合并/不改写；旧 STATE/STABILITY
-   声明未恢复。
-10. **闭源 DeckLink SDK 黑盒**：DV 升级可再次改变泄漏/时延行为；稳定性证据绑定四元组，任一项变更即作废。
-11. **direct push 治理风险**：分支保护无 required PR review；依赖本地验证 + exact-HEAD CI 纪律。
-12. **事件订阅队列**：已改为有界 4096 + try_send；卡死消费者丢弃事件并累计 `subscriber_event_drops()`（2 的幂次日志），不再无界增长。
+1. **v3 长稳 lane 冲突（Critical，最高）**：`r64-probe/run-long-v3.sh` 固定 `bmd,gstreamer`
+   debug + diagnostic auto-start，不能绑定生产 `bmd,ffmpeg-backend` release `e2f88617`；
+   历史 v3 也是 `bmd,gstreamer` debug（`c569aca7`），并非生产 binary。GStreamer v3 结果不得
+   扩展为 FFmpeg 生产 binary 的稳定性证据。D1 裁决前不得启动 2h/8h/24h。
+2. **BMD 生产漂移 / 窗口**：生产 agent `0.1.0-885b766` + Control Plane source `8b68f7b4` + 旧
+   Fastify/Web 镜像 ≠ 候选 `fc7abfa`。部署候选必须按 PR-01B provenance 六环链；窗口需 owner
+   授权并重建 protected device-2 基线（历史 PID 已不存在）。
+3. **候选控制面/Web 未部署**：候选 Fastify `f1efe8d7…` / Web `c42cbc68…` 已构建，但生产仍是旧
+   镜像；只替换 media-agent 时 Web Console 旅程验证的是旧控制面。D2 决定是否/何时替换。
+4. **Rust 工具链 Authority 差异**：BMD 候选 `1.98.0`，CI runner Authority `1.98.1`，仓库无
+   `rust-toolchain.toml`；未擅自重建。D3 决定接受或重建。
+5. **源归档原文件缺失**：`3410d7e7…` 原文件未保留；重建 `bbd0deb7…` 内容/构建复现已验证，
+   部署记录必须使用新哈希，不得伪造原哈希。
+6. **Web Console 凭据**：生产 4 auth user/0 session；浏览器旅程需 owner 提供一次性 operator
+   API key/session 或授权创建临时 test identity。D5。
+7. **protected output 基线缺失**：历史 PID 992634/5725 均不存在；窗口内必须用真实
+   `gst-launch … decklinkvideosink device-number=2` 重建并记录 PID/argv/owner/设备/连续性，
+   不得伪造。
+8. **真实 SDI 信号未知**：历史 2026-08-26 曾记录三卡 0 buffer；当前无媒体会话，窗口内先探测；
+   无信号项登记 NOT_RUN，不得用 SelfTest 冒充真实硬件。
+9. **健康语义文档/测试冲突**：`Degraded` 在最后一会话释放后保持（现有单测
+   `released_with_degraded_pending_keeps_degraded` 有意如此），ops 文档写“会话归零回落”；
+   未改代码。建议保留 fail-closed 语义并修正文档，待 owner 裁决。
+10. **fail-closed stop 无 force-release**：backend.stop 永久不可确认时只能重启 agent/人工介入；
+    受控 force-release API 属产品/安全决策（本轮明确不新增危险 API）。
+11. **backend.start 永久 hung**：`start_timeout` 有界返回并登记 `StopPending`，资源保持在 Starting；
+    materialize/instantiate 仍为进程内同步快速路径。若 backend.start 永不返回，停止无法完成，
+    需 agent 重启（不释放资源给新会话）。
+12. **GStreamer HLS 连续性缺口**：hlssink2（1.28.2）无 start-number；生产 HLS lane 已走 FFmpeg。
+13. **operator stop 不写 ENDLIST**：live 语义如此；回放/VOD 场景需显式产品决策。
+14. **Control Plane / 全量 doc-consistency 不在 required context**：required 化需 owner 分支保护变更。
+15. **PR #116 parked**：分支保留、不合并/不改写；旧 STATE/STABILITY 声明未恢复。
+16. **闭源 DeckLink SDK 黑盒 / direct push / 事件订阅队列**：DV 升级可改变泄漏/时延；稳定性
+    证据绑定四元组；分支保护无 required PR review；订阅队列已为有界 4096 + drop 计数。
+
 
 ## 9. Verification Debt
 
-- **当前候选（`fc7abfa`）的长稳 ladder**：exact commit/binary 在 BMD 上 2h(≥2h true wall-clock) →
-  8h → 24h；绑定 Runtime commit / binary hash / Desktop Video / kernel。未完成前不得写 stability verified。
-  **2026-12-10：DEFERRED** —— 生产 agent 占用 8080；runner 要求的 protected device-2 PID `992634`
-  已不存在；需 owner 批准独占窗口 + 重新建立受保护输出基线。
-- **BMD 部署候选**：`fc7abfa` 的生产部署、rollback/forward、provenance 六环链；候选与回滚制品已冻结，
-  未安装。
+- **当前候选（`fc7abfa`）的长稳 ladder**：**NOT STARTED / D1 BLOCKED**。v3 runner 只绑定
+  `bmd,gstreamer` debug diagnostic，不能绑定生产 `bmd,ffmpeg-backend` release `e2f88617`；
+  owner 需先裁决 lane。未完成前不得写 stability verified。
+- **BMD 部署候选**：`fc7abfa` 的生产部署、rollback/forward、provenance 六环链；候选/回滚制品已核验，
+  未安装。执行清单见 `2026-12-11-w2-bmd-01-preflight/WINDOW-PLAN.md`。
 - **DeckLink live smoke**：授权窗口内验证输入/输出、真实音视频、SRT/切换/故障恢复；不得与生产争用。
+  当前 **NOT_RUN**（硬件未打开）。
+- **protected output 基线**：历史 PID 已不存在；窗口内用真实 `gst-launch … device-number=2` 重建并
+  记录 PID/argv/owner/设备/连续性。当前 **NOT_RUN**。
+- **Web Console 浏览器旅程**：隔离 Web 镜像静态 200；生产浏览器登录/命令/重连未跑（无 operator 凭据）。
+  需 D5。
+- **健康语义 F8**：ops 文档“Degraded 会话归零回落”与现有单测 `released_with_degraded_pending_keeps_degraded`
+  冲突；未改代码，待 owner 裁决。
+- **工具链 F3**：候选 1.98.0 vs CI Authority 1.98.1；需 D3 接受或重建。
+- **源归档 F4**：原 `3410d7e7…` 文件未保留；重建 `bbd0deb7…` 已验证，部署记录用新哈希。
+- **候选控制面/Web**：镜像 `f1efe8d7…` / `c42cbc68…` 已构建，未部署；D2 决定窗口范围。
 - **force-release / 永久 hung backend**：受控 force-release 的产品/安全裁决；当前仅 StopPending + 重启。
 - **GStreamer HLS 连续性**：自定义 playlist publisher 或统一到 FFmpeg lane 的产品裁决。
 - **ENDLIST 语义**：operator stop / graceful shutdown 的播放列表收尾。
 - **control-plane / 全量 doc-consistency 升格 required**：需 owner 分支保护变更。
 - **PR #116 分支**：保留 parked；有效修复已提取，不合并/不改写。
+- ~~W2-BMD-01 预检~~ **DONE（2026-12-11）**：候选归档/二进制复算与可复现构建；无硬件隔离
+  network-only/gates/控制面旅程 PASS；生产只读盘点；窗口清单完成。证据
+  `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/`。
+
 - ~~Starting 取消~~ **DONE（W2-LIFECYCLE-01）**：stop 可记录取消、有界等待、迟到成功不发布 Running。
 - ~~tick 预留过期与 start 竞态~~ **DONE（W2-LIFECYCLE-01）**：活动 phase 从 expiry 排除。
 - ~~GStreamer 多会话 intake/agent_state~~ **DONE（W2-EVENT-01）**：单 drain + identity fan-out + 单全局 reducer。
@@ -226,25 +280,35 @@ CI 事实记录：
 | 10 | `W2-EVENT-01` GStreamer 多会话身份路由 | DONE | `d8a22a8` + `c6c3bca`；双 SelfTest 回归 |
 | 11 | `W2-BOUND-01` retired 有界 | DONE | `89016d9`；churn 集合为空 |
 | 12 | `W2-CI-01` 文档门禁 | DONE | `e960db5`；全量 docs PASS + CI lane |
-| 13 | `W2-BMD-01` 候选 `fc7abfa` 部署 + 2h/8h/24h | BLOCKED（需 BMD 窗口） | exact-tuple 证据 |
+| 13 | `W2-BMD-01` 预检（制品/环境/隔离冒烟/窗口清单） | DONE | `2026-12-11-w2-bmd-01-preflight/`；生产未动 |
+| 14 | `W2-BMD-01` 实机窗口（部署/短程/回滚/长稳） | BLOCKED | 需 owner D1/D2/D3/D5 + 窗口授权 |
+| 15 | 长稳 lane 裁决（GStreamer v3 vs FFmpeg lane） | OWNER DECISION | D1；未裁决不得启动 2h/8h/24h |
 | — | Backlog：force-release / GStreamer HLS / ENDLIST / control-plane required / 全量 docs required | BACKLOG | 产品/架构/owner 裁决 |
+
 
 ## 11. Next Window Handoff
 
 1. `git fetch`；核对 `git rev-parse HEAD`、`origin/main`、GitHub live main 三者一致；若 live main 有新 commit，
    只 reconcile 新 commit，不重读整份历史。
 2. 读本文件 §3–§4（`scripts/agent/state-scope.sh 3-4`）。不要读 `current-work.yaml`（已退役）。
-3. 先确认 `W2-BMD-01` 是否获窗口；未获窗口前不启动媒体、不占 DeckLink、不重启生产。
-4. 候选 `fc7abfa` 已冻结；若继续工程工作，只接受 owner 明确授权的残余项（force-release、
-   GStreamer HLS/ENDLIST、required-context 升格）。每包独立 commit/push/CI + BMD 软件验证。
-5. 本地不能完整编译 BMD/GStreamer 组合时，用 BMD `/home/lytv/vbmf-check/media-agent` 验证；
-   macOS 的 libc target 依赖限制不是代码缺陷。候选构建用 `git archive` 干净源。
-6. 不合并/不关闭/不改写 PR #116；不清理 Git 历史；不 force push；不新建临时开发分支。
-7. 收工前更新本文件 §2/§3/§5/§7/§8/§9/§10，并报告：改动、验证级别、CI run、未验证项、live HEAD、working tree。
+3. 先读 `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/PREFLIGHT.md` 与
+   `WINDOW-PLAN.md`。未获 owner D1/D2/D3/D5 与窗口授权前，不启动媒体、不占 DeckLink、
+   不重启生产、不运行 2h/8h/24h。
+4. **D1 未裁决前不要运行 `r64-probe/run-long-v3.sh`**：它只构建/运行 `bmd,gstreamer` debug
+   diagnostic，不能绑定生产 `e2f88617` FFmpeg release；不得用其结果替代生产 binary 稳定性。
+5. 候选制品：source `fc7abfa`、release `e2f88617…`、gates `8e2736d0…`、归档 `bbd0deb7…`、
+   候选 Fastify `f1efe8d7…` / Web `c42cbc68…`。生产回滚 `0.1.0-885b766` / `564a6d95…`。
+6. 无硬件验证可继续用隔离端口（如 `18080/18051/19351`）与隔离 compose；不得替换生产
+   `/opt/vbmf/current`、不得改 `/home/lytv/main-20261124`、不得动 `/opt/vbmf-dev/repo`。
+7. 不合并/不关闭/不改写 PR #116；不清理 Git 历史；不 force push；不新建临时开发分支。
+8. 收工前更新本文件 §2/§3/§5/§7/§8/§9/§10，并报告：改动、验证级别、CI run、未验证项、live HEAD、working tree。
+
 
 ---
 
 **History anchors**：`git show c9f84dc:.project/STATE.md`（2026-12-10 前完整 ledger）·
 `docs/superpowers/reports/2026-11-25-pr-stab-01-sdk-leak-attribution.md`（RSS RCA）·
 `evidence/bmd-10.30.15.10/EVIDENCE-INDEX.md`（硬件/长稳证据索引）·
-`evidence/bmd-10.30.15.10/2026-12-10-w2-candidate/CANDIDATE.md`（W2 候选/回滚/未验证项）。
+`evidence/bmd-10.30.15.10/2026-12-10-w2-candidate/CANDIDATE.md`（W2 候选/回滚/未验证项）·
+`evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/`（预检/窗口清单/实测日志）。
+

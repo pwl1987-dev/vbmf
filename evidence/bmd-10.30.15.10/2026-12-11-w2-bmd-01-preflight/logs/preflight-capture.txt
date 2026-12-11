@@ -1,0 +1,24 @@
+# W2-BMD-01 preflight capture
+captured_at=2026-12-11T09:19:54+08:00
+host=lytv kernel=7.0.0-44-generic
+dv=16.5a1 dpkg=16.5a1
+rustc=rustc 1.98.0 (88d9e12ae 2026-08-18) cargo=cargo 1.98.0 (797e8a9bc 2026-08-05)
+gst=gst-launch-1.0 version 1.28.2 ffmpeg=ffmpeg version git-2026-08-23-1019f8f-+allcodec-20260824 Copyright (c) 2000-2026 the FFmpeg developers
+machine_id=709ceacda35847a6b61350397eef8a39
+candidate_archive_sha256=bbd0deb7dbf092d2c4845f724e48fa62c5d7d07838fc869267ef1d9c64b23d8f
+candidate_archive_commit=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+candidate_binary_sha256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+candidate_gates_sha256=8e2736d0670f15147826327715fc1433baf93b63a57857470d927d2634f9fa6f
+rollback_binary_sha256=564a6d95dfcac970d9a3a4721d22694809dafee631d65d509547125f0e26a63b
+fastify_image=sha256:f1efe8d7a27413cc876b82bc8dad3ed5993242225337eee0b7ae9501e2719961 2026-12-11T09:10:34.059086106+08:00
+web_image=sha256:c42cbc68c119d1729b1e57581bf7cf7eda81c5dfa18d5db7b427c6da3a14bd24 2026-12-11T09:11:10.477290352+08:00
+production_agent=1089012 /opt/vbmf/0.1.0-885b766
+production_health={"active_pipelines":0,"clock_lost_events":0,"devices":3,"dropped_bus_events":0,"state":"Ready"}
+production_ports=LISTEN 0      128        127.0.0.1:8080       0.0.0.0:*    users:(("media-agent",pid=1089012,fd=6))|LISTEN 0      128       172.17.0.1:50051      0.0.0.0:*    users:(("media-agent",pid=1089012,fd=5))|LISTEN 0      4096         0.0.0.0:8081       0.0.0.0:*                                            |LISTEN 0      4096            [::]:8081          [::]:*                                            |
+candidate_network_only_health={"active_pipelines":0,"clock_lost_events":0,"devices":0,"dropped_bus_events":0,"pipelines":[],"state":"Degraded"}
+isolated_runtime={"devices":[],"ports":[],"resources":[{"device_id":"00000000-0000-0000-0000-000000000000","id":"53ea6310-663b-531e-b3ad-1ca1f96c1ab2","state":"available"}],"sessions":[{"id":"d0e61de5-4584-41ef-ad04-606169981c12","label":"session-d0e61de5458441efad04606169981c12","state":"released","phase":"released","outputs":["hls"],"inputs":[]}],"capabilities":[],"program_switch":null,"generated_at_ms":1796951974434,"observation_revision":4,"observation_lineage":"6124fdd8-21a0-4481-91eb-0f92eaa08b88"}
+isolated_start={"command_id":"279f9edf-4eba-4cab-908e-0c057b46d15b","state":"completed","kind":"start_session","created_at":"2026-12-11T01:18:54.405Z","verdict":{"classification":null,"command_id":"279f9edf-4eba-4cab-908e-0c057b46d15b","detail":null,"kind":"start_session","status":{"status":"executed"}},"terminal_at":"2026-12-11T01:18:54.414Z"}
+isolated_stop={"command_id":"a0bdcf86-bf34-475b-9e20-77b0662d7cbd","state":"completed","kind":"stop_session","created_at":"2026-12-11T01:19:32.353Z","verdict":{"classification":null,"command_id":"a0bdcf86-bf34-475b-9e20-77b0662d7cbd","detail":null,"kind":"stop_session","status":{"status":"executed"}},"terminal_at":"2026-12-11T01:19:32.377Z"}
+hls_files=index.m3u8=223 seg00010.ts=280872 seg00009.ts=945076 seg00008.ts=907288 seg00007.ts=946016 seg00006.ts=881156 seg00005.ts=938120 
+residue_agents=2332910 /home/lytv/vbmf-candidates/fc7abfa/bin/media-agent|
+residue_ffmpeg=

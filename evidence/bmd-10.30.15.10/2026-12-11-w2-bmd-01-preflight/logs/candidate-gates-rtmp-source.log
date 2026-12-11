@@ -1,0 +1,6 @@
+RF-SRC-RTMP-02 D10 startup PASS device_discovery=0 bootstrap_device_leases=0 device_resources=0 network_resources=1 manifest_bytes=172
+RF-SRC-RTMP-01 source PASS session=session-9c4ba5e925b148679590906971f61c3f source_id=86155b8d-fd7a-53bd-a806-7637112ca3c7          codecs=h264,aac listener=loopback signal_verified=true
+RF-SRC-RTMP-01 recovery PASS old_consumer_pid=2327370          new_consumer_pid=2327642 attributed=PublisherDisconnected          supervisor=Recovered codecs=h264,aac
+RF-SRC-RTMP-01 teardown PASS phase=Released resource=Available          lease=NONE monitor=exited publisher_orphan=NONE
+RF-SRC-RTMP-02 D10 teardown PASS ffmpeg_child=none listener=released-with-child stderr_reader=joined-by-reaper monitor=exited network_lease=none network_resource=available manifest_bytes_unchanged=true
+RF_SRC_RTMP_01_BMD_SOURCE_RECOVERY_PASS

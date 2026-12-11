@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: vbmf
+      POSTGRES_PASSWORD: ${DBPASS}
+      POSTGRES_DB: vbmf
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vbmf -d vbmf"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "127.0.0.1:15434:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+  fastify:
+    image: vbmf-candidate/fastify:fc7abfa
+    network_mode: host
+    environment:
+      DATABASE_HOST: 127.0.0.1
+      DATABASE_PORT: "15434"
+      DATABASE_USER: vbmf
+      DATABASE_PASSWORD: ${DBPASS}
+      DATABASE_NAME: vbmf
+      MEDIA_AGENT_RPC_URL: http://127.0.0.1:18051
+      HOST: 127.0.0.1
+      PORT: "18081"
+      MIGRATE_ON_BOOT: "true"
+      BETTER_AUTH_SECRET: ${AUTHSECRET}
+      TRUST_PROXY: "true"
+      LOG_LEVEL: info
+    depends_on:
+      db:
+        condition: service_healthy
+  web:
+    image: vbmf-candidate/web:fc7abfa
+    ports:
+      - "127.0.0.1:18082:5173"
+volumes:
+  pgdata:

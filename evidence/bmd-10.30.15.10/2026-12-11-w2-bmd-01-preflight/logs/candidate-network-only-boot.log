@@ -1,0 +1,7 @@
+{"timestamp":"2026-12-11T01:13:19.203772Z","level":"INFO","fields":{"message":"network-only production composition ready: NetworkSourceBinding → Network Resources → SessionManager → FFmpeg MediaBackend (no device discovery, no device binding manifest, no device leases, no DeckLink, zero media started); 生产监督工厂已接线 (RTMP recovery monitor, owner-aware)","authorized_sources":1},"target":"media_agent"}
+{"timestamp":"2026-12-11T01:13:19.203964Z","level":"INFO","fields":{"message":"media-agent network-only runtime loaded; media lifecycle remains Session/MediaBackend owned"},"target":"media_agent"}
+{"timestamp":"2026-12-11T01:13:19.204111Z","level":"INFO","fields":{"message":"internal runtime control listening (network-only; /internal/v1/agent; 默认回环·私有 bind 为显式运维动作·该面无认证不公网, RCE-D3-R)","bind":"172.17.0.1:18051"},"target":"media_agent"}
+{"timestamp":"2026-12-11T01:13:19.204134Z","level":"INFO","fields":{"message":"health+api endpoints listening (network-only; internal-only; 经反向代理/认证暴露, 见用户 §二十二)","bind":"127.0.0.1:18080"},"target":"media_agent"}
+{"timestamp":"2026-12-11T01:13:19.291730Z","level":"INFO","fields":{"message":"graceful shutdown signal received; draining network sessions","cause":"Terminated"},"target":"media_agent"}
+{"timestamp":"2026-12-11T01:13:19.291749Z","level":"INFO","fields":{"message":"graceful shutdown: network sessions drained","count":0},"target":"media_agent"}
+{"timestamp":"2026-12-11T01:13:19.291755Z","level":"INFO","fields":{"message":"graceful shutdown complete (exit 0)"},"target":"media_agent"}

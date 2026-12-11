@@ -1,0 +1,25 @@
+# W2-BMD-01 health semantics observation (F8)
+
+Observed in the isolated candidate stack (no hardware):
+- session started via `POST /api/v1/sessions` → `running`
+- RTMP publisher connected → `Capturing` (SignalVerified)
+- publisher disconnected → `Degraded`
+- `POST /api/v1/sessions/{id}/stop` → `executed`; runtime `released`, resource `available`
+- `/health` after stop: `state=Degraded`, `active_pipelines=0`
+
+Reproduction/test evidence (temporary test, reverted; candidate code unchanged):
+- Added `agent_health::tests::reducer_released_last_degraded_session_returns_ready`.
+- Before any fix it failed:
+  `assertion left == right failed: left: Some((Ready, Degraded)) right: None`.
+- After a candidate fix (session-zero clears Degraded), the existing test
+  `health::tests::released_with_degraded_pending_keeps_degraded` failed:
+  `left: Ready right: Degraded`.
+- The existing test comment says: "会话归零但故障 pending 未重置 (无 recovered) → 维持 Degraded,
+  不偷回 Ready."
+- Frozen ops doc `STANDALONE_MEDIA_AGENT_OPERATIONS.md` §Readiness says Degraded waits for
+  `recovered` / 会话归零回落, which is not identical to the test's "keep Degraded" rule.
+
+Decision in this preflight: **no code change** (candidate identity preserved). Owner must choose:
+1. keep the fail-closed behavior (Degraded until `recovered` or a new session) and correct the
+   ops doc wording; or
+2. change the reducer to clear Degraded on last-session release and update the existing test.

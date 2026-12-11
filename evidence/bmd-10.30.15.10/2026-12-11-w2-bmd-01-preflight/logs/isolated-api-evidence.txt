@@ -1,0 +1,28 @@
+# Isolated candidate control-plane API evidence (2026-12-11)
+
+> Captured from an isolated Fastify + candidate agent + isolated Postgres stack.
+> The test API key and `.env` secrets were deleted; they are not reproduced here.
+
+## POST /api/v1/sessions (start_session)
+
+```json
+{"command_id":"279f9edf-4eba-4cab-908e-0c057b46d15b","state":"completed","kind":"start_session","created_at":"2026-12-11T01:18:54.405Z","verdict":{"classification":null,"command_id":"279f9edf-4eba-4cab-908e-0c057b46d15b","detail":null,"kind":"start_session","status":{"status":"executed"}},"terminal_at":"2026-12-11T01:18:54.414Z"}
+```
+
+## GET /api/v1/runtime (after stop_session; final state)
+
+```json
+{"devices":[],"ports":[],"resources":[{"device_id":"00000000-0000-0000-0000-000000000000","id":"53ea6310-663b-531e-b3ad-1ca1f96c1ab2","state":"available"}],"sessions":[{"id":"d0e61de5-4584-41ef-ad04-606169981c12","label":"session-d0e61de5458441efad04606169981c12","state":"released","phase":"released","outputs":["hls"],"inputs":[]}],"capabilities":[],"program_switch":null,"generated_at_ms":1796951974434,"observation_revision":4,"observation_lineage":"6124fdd8-21a0-4481-91eb-0f92eaa08b88"}
+```
+
+## POST /api/v1/sessions/{id}/stop (stop_session)
+
+```json
+{"command_id":"a0bdcf86-bf34-475b-9e20-77b0662d7cbd","state":"completed","kind":"stop_session","created_at":"2026-12-11T01:19:32.353Z","verdict":{"classification":null,"command_id":"a0bdcf86-bf34-475b-9e20-77b0662d7cbd","detail":null,"kind":"stop_session","status":{"status":"executed"}},"terminal_at":"2026-12-11T01:19:32.377Z"}
+```
+
+## During-publish observations (not a wire dump)
+
+- `/health`: `{"active_pipelines":1,"clock_lost_events":0,"devices":0,"dropped_bus_events":0,"pipelines":[{"audio_frame_count":0,"backend":"ffmpeg","clock_lost_events":0,"dropped_bus_events":0,"frames":164,"handle":1,"video_frame_count":164}],"state":"Capturing"}`
+- HLS files observed: `index.m3u8`, `seg00000.ts`, `seg00001.ts`, `seg00002.ts` (sizes recorded in the preflight capture).
+- Stop residue: no ffmpeg child, no `19351` listener.
