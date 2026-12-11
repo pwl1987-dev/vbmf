@@ -23,6 +23,10 @@
   W2-BMD-01 预检（制品复算、无硬件隔离冒烟、生产只读盘点、窗口清单）、
   FF lane 验收工具 PR-STAB-01-FF v1（D1=A 实现：阈值逐字=v3、fail-closed preflight、
   真机线协议验证；资格档未执行）。
+- CI（`5023fdb`）：四条 workflow 全绿。media-agent CI 的
+  `ffmpeg_rt_01_spawn_failure_does_not_kill_other_live_children` 首跑偶发红一次——两 commit 间
+  Rust 零改动、同 SHA 重跑绿，判定为并行执行竞态 flake；**未改 CI 重试语义**（不改验收语义）。
+  窗口期若再遇该测试红：先同 SHA 重跑复核，连续两红才按缺陷流程走。
 - 当前候选：exact source `fc7abfa`；release binary `e2f88617…958b`（可复现）；gates `8e2736d0…`；
   可部署归档 `bbd0deb7…`；候选 Fastify/Web 镜像已构建但未部署。
 - **阻塞**：FF lane 2h/8h/24h 执行需 owner 确认 D1=A + 窗口授权（工具已就绪，preflight
@@ -292,7 +296,7 @@ CI 事实记录：
 | 11 | `W2-BOUND-01` retired 有界 | DONE | `89016d9`；churn 集合为空 |
 | 12 | `W2-CI-01` 文档门禁 | DONE | `e960db5`；全量 docs PASS + CI lane |
 | 13 | `W2-BMD-01` 预检（制品/环境/隔离冒烟/窗口清单） | DONE | `2026-12-11-w2-bmd-01-preflight/`；生产未动 |
-| 14 | `W2-BMD-01` FF lane 验收工具（PR-STAB-01-FF v1） | DONE | `r64-probe/*ffmpeg-v1*` + `FFMPEG-LANE-V1.md`；线协议/fail-closed 已验证；资格档未执行 |
+| 14 | `W2-BMD-01` FF lane 验收工具（PR-STAB-01-FF v1） | DONE | `r64-probe/*ffmpeg-v1*` + `FFMPEG-LANE-V1.md`；线协议/fail-closed 已验证；CI `5023fdb` 4/4 绿；资格档未执行 |
 | 15 | `W2-BMD-01` 实机窗口（部署/短程/回滚/长稳） | BLOCKED | 需 owner D1/D2/D3/D5 + 窗口授权 |
 | 16 | 长稳 lane 裁决（GStreamer v3 vs FFmpeg lane） | OWNER DECISION | D1；未裁决不得启动 2h/8h/24h |
 | — | Backlog：force-release / GStreamer HLS / ENDLIST / control-plane required / 全量 docs required | BACKLOG | 产品/架构/owner 裁决 |
