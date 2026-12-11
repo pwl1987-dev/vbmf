@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # VBMF standalone lane installer — STANDALONE-ENTRY-01 S6/S7（SE-01B + SE-01B-FIX）
 #
-# 用法: install.sh <archive.tar.gz> <version-tag> [ci-run-id]
+# 用法: install.sh [--no-activate] <archive.tar.gz> <version-tag> [ci-run-id]
+#   --no-activate: 阶段安装 —— 落成 <tag> 版本目录后**不切 current**（W2-BMD-01
+#     开窗前字节核对序：非激活安装 → sha256/provenance 校验 → switch-current.sh
+#     显式 promote）。失败路径语义不变：任何校验失败 current 不变。
 #   version-tag 必须形如 <version>-<short-sha>（拒绝 floating ref）；
 #   <short-sha> 必须是 archive 内嵌 git commit SHA（git get-tar-commit-id）的前缀，
 #   否则拒绝安装 —— commit identity 只信 archive 本身，绝不从 filename/tag 猜 SHA。
@@ -20,14 +23,20 @@
 #      self-check；任一步失败 trap 自动清理 staging，正式 <tag> 目录不出现，current 不变
 #   4. 全部成功后同文件系统 mv -T 原子落成最终 <tag>（落成前再查目标不存在，
 #      rename 对已存在空目录会静默成功，必须显式 fail-closed），再原子切 current
+#      （默认行为；--no-activate 阶段安装则停在此处，current 不变）
 #   5. 确保 /var/lib/vbmf 存在（S7 预留，不伪造用途；owner/mode 记入 manifest）
 #
 # 边界: 绝不触碰 /opt/vbmf-dev；绝不修改既有版本目录内容；不读取/不复制 Runtime 状态
 # （Runtime owns truth —— 本脚本只做 文件/构建/symlink，无任何健康或状态判断）。
 set -euo pipefail
 
-usage() { echo "usage: install.sh <archive.tar.gz> <version-tag> [ci-run-id]" >&2; exit 2; }
+usage() { echo "usage: install.sh [--no-activate] <archive.tar.gz> <version-tag> [ci-run-id]" >&2; exit 2; }
 
+NO_ACTIVATE=0
+if [ "${1:-}" = "--no-activate" ]; then
+  NO_ACTIVATE=1
+  shift
+fi
 [ $# -ge 2 ] || usage
 ARCHIVE=$1
 TAG=$2
@@ -137,12 +146,18 @@ SC_ARCHIVE_SHA=$(gzip -dc "$ARCHIVE" | git get-tar-commit-id || true)
 mv -T "$STAGING" "$DEST"
 INSTALL_DONE=1
 
-# 原子切换 current（tmp symlink + rename；读侧任一时刻看到完整旧或新版本）
-ln -sfn "$DEST" "$ROOT/current.tmp.$$"
-mv -T "$ROOT/current.tmp.$$" "$ROOT/current"
 echo "installed $TAG"
 echo "  git_commit_sha=$GIT_COMMIT_SHA"
 echo "  archive_sha256=$ARCHIVE_SHA"
 echo "  media_agent_sha256=$BIN_SHA"
 echo "  var_lib=$VAR_LIB_STAT"
-echo "  current -> $ROOT/current"
+if [ "$NO_ACTIVATE" = "1" ]; then
+  # 阶段安装收口（W2-BMD-01）：不触碰 current —— promote 只能走 switch-current.sh
+  # （provenance 复核通过才原子切换；核对失败 ⇒ current 保持指向上一版本）
+  echo "  staged (NOT activated): current untouched; promote via switch-current.sh $TAG"
+else
+  # 原子切换 current（tmp symlink + rename；读侧任一时刻看到完整旧或新版本）
+  ln -sfn "$DEST" "$ROOT/current.tmp.$$"
+  mv -T "$ROOT/current.tmp.$$" "$ROOT/current"
+  echo "  current -> $ROOT/current"
+fi

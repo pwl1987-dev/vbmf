@@ -99,13 +99,15 @@ MANIFEST_MACHINE_ID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[
   echo "identity mismatch: manifest machine_id='$MANIFEST_MACHINE_ID' vs VBMF_MACHINE_ID='$VBMF_MACHINE_ID'" >&2
   exit 2
 }
-if command -v ss >/dev/null 2>&1; then
-  PORTS_LISTEN="$(ss -ltn 2>/dev/null || true)"
-  # shellcheck disable=SC2254  # 需要逐项匹配 8080/50051 监听形态
-  if [[ "$PORTS_LISTEN" =~ :(8080|50051)([[:space:]]|$) ]]; then
-    echo "preflight failed: 8080/50051 already listening (production must be stopped in an authorized window)" >&2
-    exit 2
-  fi
+if ! command -v ss >/dev/null 2>&1; then
+  echo "preflight failed: ss unavailable, cannot verify 8080/50051 are free (fail-closed)" >&2
+  exit 2
+fi
+PORTS_LISTEN="$(ss -ltn)" || { echo "preflight failed: ss -ltn failed (fail-closed)" >&2; exit 2; }
+# shellcheck disable=SC2254  # 需要逐项匹配 8080/50051 监听形态
+if [[ "$PORTS_LISTEN" =~ :(8080|50051)([[:space:]]|$) ]]; then
+  echo "preflight failed: 8080/50051 already listening (production must be stopped in an authorized window)" >&2
+  exit 2
 fi
 test -r "/proc/$PROTECTED_PID/cmdline" || { echo "protected device pid missing: $PROTECTED_PID" >&2; exit 2; }
 PROTECTED_CMD="$(tr '\0' ' ' < "/proc/$PROTECTED_PID/cmdline")"

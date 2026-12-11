@@ -49,6 +49,15 @@ jobs:
       # 不需要 BMD 真机 (CI 无 DeckLink runtime), 但守住「守卫必须 fail-closed」。
       - name: decklink runtime guard tests
         run: bash scripts/ci/test-decklink-runtime-script.sh
+      # W2-BMD-01 开窗前修订（2026-12-12）：standalone 安装/切换/回滚负例矩阵 ——
+      # staged 安装成功不切 current、promote 失败/篡改不切换、重装拒绝、双向回滚。
+      # 纯 fixture + stub cargo，无需 BMD/硬件（Linux GNU 用户空间）。
+      - name: standalone installer failure matrix
+        run: bash ops/standalone/tests/install-failure-matrix.sh
+      # FF lane 端口门负例矩阵（shim ss，无真实端口绑定）：:8080/:50051 占用拒绝、
+      # ss 缺失/失败 fail-closed、无关端口放行；wrapper 与 driver 双层各自验证。
+      - name: ffmpeg-lane port preflight matrix
+        run: bash r64-probe/test_port_preflight_ffmpeg_v1.sh
       - name: v3 tooling byte-compile
         run: python3 -m py_compile r64-probe/collect-long-v3.py r64-probe/analyze-long-v3.py
       - name: ffmpeg-lane tooling byte-compile
@@ -57,6 +66,8 @@ jobs:
         run: bash -n r64-probe/run-long-v3.sh && bash -n r64-probe/r64-stability-long.sh
       - name: shell syntax (ffmpeg-lane runner + driver)
         run: bash -n r64-probe/run-long-ffmpeg-v1.sh && bash -n r64-probe/r64-stability-ffmpeg-v1.sh
+      - name: shell syntax (standalone installer suite + port preflight test)
+        run: bash -n ops/standalone/install.sh && bash -n ops/standalone/switch-current.sh && bash -n ops/standalone/tests/install-failure-matrix.sh && bash -n r64-probe/test_port_preflight_ffmpeg_v1.sh
       - name: shellcheck (v3 runner)
         run: shellcheck r64-probe/run-long-v3.sh
       - name: shellcheck (ffmpeg-lane runner + driver)

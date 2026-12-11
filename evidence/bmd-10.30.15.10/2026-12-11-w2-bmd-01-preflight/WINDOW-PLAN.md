@@ -31,7 +31,7 @@
 
 | 服务 | 处理 |
 |---|---|
-| `vbmf-media-agent.service` | 停止 → 替换/回滚 → 启动；窗口内由候选占用 8080/50051 |
+| `vbmf-media-agent.service` | 停止 → 替换/回滚 → 启动；窗口内 8080/50051 按 §5 端口状态机在候选服务与 harness 之间移交（同一时刻唯一拥有者） |
 | `ops-fastify-1` / `ops-web-1` / `ops-nginx-1` / `ops-db-1` | 默认保持运行；仅记录版本/配置；若 D2=替换则纳入回滚 |
 | DeckLink `dv0/dv1/io0` | 窗口内由候选 + protected output 使用；结束后恢复生产占用状态 |
 | `/var/lib/vbmf/hls` | 备份旧切片后清理；窗口内产物单独留证 |
@@ -138,44 +138,100 @@ for i in $(seq 1 30); do kill -0 "$PID" || { echo "PROTECTED_DIED"; break; }; sl
 监视器/下游路由确实收到 device-2 输出画面——测试图 ball 可见；不可见即不开窗）、
 输出连续性、验收期间中断/抢占情况。
 
-## 4. 部署候选 media-agent（provenance 六环）
+## 4. 部署候选 media-agent（非激活安装 → 校验 → 显式 promote）
+
+> **2026-12-12 修订（关闭执行时序缺陷 1）**：原 `install.sh` 落成后自动切
+> current，使"切 current 之前核对"不成立。现改用 `install.sh --no-activate`
+> 阶段安装：落成版本目录后**不触碰 current**；全部校验通过后才用
+> `switch-current.sh` 显式 promote（其自带 provenance 复核，任何不符拒绝切换）。
+> 校验失败 ⇒ current 仍指生产 `0.1.0-885b766`，按 §9 退出即可（生产未被触碰，
+> 无需回滚动作）。执行所用 `ops/standalone/{install.sh,switch-current.sh}` 必须
+> 与 main exact-HEAD 逐字节一致（sha256 核对；不沿用候选工作区 fc7abfa 里的
+> 旧副本——它没有 `--no-activate`），随 §7.2 工具同步放入
+> `~/vbmf-candidates/ff-lane-v1/ops-standalone/`。该两脚本的 staged/promote/
+> 篡改负例已在隔离矩阵全绿（`ops/standalone/tests/install-failure-matrix.sh`
+> 53/53，含"staged 成功也不切 current""promote 失败不切换"反例）。
 
 ```bash
 # 4.1 复核制品（必须在 BMD 上重新计算，不引用历史值）
 sha256sum /home/lytv/vbmf-candidates/fc7abfa/vbmf-fc7abfa.tar.gz
 gzip -dc /home/lytv/vbmf-candidates/fc7abfa/vbmf-fc7abfa.tar.gz | git get-tar-commit-id
 sha256sum /home/lytv/vbmf-candidates/fc7abfa/bin/media-agent
+# 执行工具字节核对（exact-HEAD）
+sha256sum ~/vbmf-candidates/ff-lane-v1/ops-standalone/install.sh \
+          ~/vbmf-candidates/ff-lane-v1/ops-standalone/switch-current.sh
 
-# 4.2 安装（versioned dir + staging + atomic current；不覆盖旧版本）
-cd /home/lytv/vbmf-candidate-fc7abfa
-bash ops/standalone/install.sh \
+# 4.2 非激活安装（staging 原子落成版本目录；绝不触碰 current；不覆盖旧版本）
+bash ~/vbmf-candidates/ff-lane-v1/ops-standalone/install.sh --no-activate \
   /home/lytv/vbmf-candidates/fc7abfa/vbmf-fc7abfa.tar.gz \
   0.1.0-fc7abfa \
   <exact-HEAD-ci-run-id>
 
-# 4.3 六环核对
-readlink -f /opt/vbmf/current
+# 4.3 六环核对 —— 对 staged 版本目录；此刻 current 必须仍指生产（未激活证据）
+readlink -f /opt/vbmf/current   # 期望 /opt/vbmf/0.1.0-885b766（未变）
 python3 - <<'PY'
 import json
-m=json.load(open('/opt/vbmf/current/install-manifest.json'))
+m=json.load(open('/opt/vbmf/0.1.0-fc7abfa/install-manifest.json'))
 print({k:m[k] for k in ('version_tag','git_commit_sha','archive_sha256','media_agent_sha256','features','ci_run_id')})
 PY
-# 4.4 隔离 staging 字节核对（切 current 之前，必须逐字节等于冻结候选）
+
+# 4.4 激活前字节核对（必须逐字节等于冻结候选；失败 ⇒ 直接 §9 退出）
 sha256sum /opt/vbmf/0.1.0-fc7abfa/bin/media-agent
 # 期望 e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
-# （与 /home/lytv/vbmf-candidates/fc7abfa/bin/media-agent 逐字节一致；不一致 ⇒ 不切 current，回滚报告）
+# （与 /home/lytv/vbmf-candidates/fc7abfa/bin/media-agent 逐字节一致）
+
+# 4.5 显式 promote（provenance 复核通过才原子切换；失败即拒绝且 current 不变）
+bash ~/vbmf-candidates/ff-lane-v1/ops-standalone/switch-current.sh 0.1.0-fc7abfa
+readlink -f /opt/vbmf/current
 sha256sum /opt/vbmf/current/bin/media-agent
 ```
 
-验收判据：
+验收判据（4.2–4.4 期间 `current -> /opt/vbmf/0.1.0-885b766` 不变；4.5 后才指向候选）：
 
 - `git_commit_sha == fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac`
 - `archive_sha256 == bbd0deb7dbf092d2c4845f724e48fa62c5d7d07838fc869267ef1d9c64b23d8f`
 - `media_agent_sha256 == e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b`
 - `features == bmd,ffmpeg-backend`
-- `current -> /opt/vbmf/0.1.0-fc7abfa`
+- promote 后 `current -> /opt/vbmf/0.1.0-fc7abfa` 且其 `bin/media-agent` sha256 == `e2f88617…`
 
-## 5. 启动候选与短程实机验收
+## 5. 端口状态机、工具链首验与短程实机验收
+
+> **端口所有权状态机（2026-12-12 修订，关闭执行时序缺陷 2）**：8080/50051 同一
+> 时刻只有一个拥有者。`FREE`（无人监听）⇄ `CANDIDATE`（systemd 候选服务），
+> 窗口结束回到 `PROD`。FF harness rung（probe/smoke/cont-smoke/2h/8h/24h/
+> cont-24h）**只允许在 FREE 执行**——harness 自行拉起 pinned binary，wrapper 与
+> driver 双层 preflight 对端口占用结构性拒绝（`ss` 缺失/失败同样 fail-closed）。
+> 每次转换必须显式走 停止 → 确认释放（`PORTS_STILL_HELD` 即中止）→ 启动 →
+> 确认就绪；禁止在候选服务持端口时调 harness。
+>
+> 窗口 A 端口序列：FREE（§2 停止后）→ §5.0 harness 首验（FREE）→ §5.1/§6 候选
+> 服务（CANDIDATE）→ 窗口 A 末按 §8 恢复 PROD。窗口 B 序见 §7.2 准入序。
+
+### 5.0 v1.1 工具链真机首验（此刻端口 FREE：§2 停止后无任何服务占用）
+
+```bash
+ss -ltn | grep -E ':(8080|50051)\b' && { echo "PORTS_HELD_BEFORE_HARNESS — 中止"; exit 1; }
+cd /home/lytv/vbmf-candidates/ff-lane-v1
+export SOURCE_COMMIT=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+export VBMF_FF_BIN=/opt/vbmf/0.1.0-fc7abfa/bin/media-agent
+export VBMF_FF_EXPECTED_BIN_SHA256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+export FF_BINDING_MANIFEST=/etc/vbmf/device-binding.json
+export VBMF_MACHINE_ID=709ceacda35847a6b61350397eef8a39
+export PROTECTED_PID=$(cat /run/vbmf-protected-output.pid)
+bash run-long-ffmpeg-v1.sh probe        # 兼 SDI 输入信号预检（单生命周期 + 拓扑钉扎）
+export EXPECTED_TOPOLOGY=$HOME/a2-8-02i-evidence/<probe目录>/probe-topology.json
+bash run-long-ffmpeg-v1.sh smoke        # churn 工具链链路验证（非资格）
+bash run-long-ffmpeg-v1.sh cont-smoke   # 连续档工具链链路验证（非资格，120s 单会话）
+```
+
+- 这是 PR-STAB-01-FF v1.1 工具链**首次真机执行**（此前只有隔离端口线协议验证与
+  40/40 反例测试）。工具缺陷按缺陷流程处理：修复回 main exact-HEAD、CI 绿后
+  重新同步到 `~/vbmf-candidates/ff-lane-v1/` 再重验；不得在 BMD 上就地改工具。
+- probe 因无真实 SDI 输入信号失败 ⇒ 如实登记（§5.1 同口径），帧相关项 NOT_RUN；
+  该情形下资格档（窗口 B）无从执行，窗口 A 继续不依赖信号的项，报告如实写明。
+- 首验证据属窗口 A；窗口 B 仍按 §7.2 完整重走 probe→…→cont-24h（绑定窗口 B
+  自己的 probe 拓扑 pin），两窗口证据不拼接。
+- 首验通过后才进入 §5.1——此时才**第一次**启动 systemd 候选服务。
 
 ```bash
 sudo systemctl start vbmf-media-agent
@@ -305,9 +361,18 @@ bash r64-probe/run-long-v3.sh 2h
 > ——churn 与持续运行结论分开表述；②真实 FFmpeg 子进程资源判据（ff4：逐身份
 > RSS/僵尸回收/进程树斜率/身份连续性/protected 中途存活）。阈值均在资格测试前
 > 固定于 FFMPEG-LANE-V1.md §7。判据阈值逐字=v3 的部分不变。
+>
+> **窗口 B 准入序（端口状态机，2026-12-12 修订）**：窗口 B 是独立授权窗口，从
+> §8 恢复后的生产态出发——①§1.2 备份复核（可读校验失败不开窗）→ ②§2 停止顺序
+> （runner 离线 → 停生产 agent → 端口/设备释放门）→ ③protected output 重建或
+> 确认存活（真实 PID，§3）→ ④promote 候选（`switch-current.sh 0.1.0-fc7abfa`，
+> staged 目录已于窗口 A §4.4 核对，provenance 由脚本复核）→ ⑤此刻端口 FREE，
+> 才执行下列 rung。rung 期间**不启动** systemd 候选服务（harness 自拉 pinned
+> binary；服务若意外运行，preflight 结构性拒绝）。rung 全部结束后按 §8 恢复生产。
 
 ```bash
 cd /home/lytv/vbmf-candidates/ff-lane-v1   # 与仓库 r64-probe/ 同文件集（已部署）
+ss -ltn | grep -E ':(8080|50051)\b' && { echo "PORTS_HELD_BEFORE_RUNGS — 中止"; exit 1; }
 export SOURCE_COMMIT=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
 export VBMF_FF_BIN=/opt/vbmf/0.1.0-fc7abfa/bin/media-agent   # provenance 六环完成后
 export VBMF_FF_EXPECTED_BIN_SHA256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
@@ -376,5 +441,31 @@ bash run-long-ffmpeg-v1.sh cont-24h  # 资格：churn 阶梯 256/1019/3055 cycle
 | 授权 | owner 明确窗口时间 + 现场播出安全确认（D1=A/D2/D5 已于 2026-12-11 确认） |
 | 现场配合 | owner/播出值班确认输出路由与可停范围；§3 重建后实际看到 device-2 画面 |
 | **窗口 A** | 备份+停生产+protected 重建+部署+短程实机矩阵+故障恢复+回滚演练+恢复生产 ≈ **4–6h**（连续占用） |
-| **窗口 B** | FF lane 长稳认证 ≈ **+60h**：churn 阶梯 2h+8h+24h=34h（真实 wall-clock）+ cont-24h 24h + probe/smoke/cont-smoke ≈ 0.5h + rung 间分析/恢复/间歇 ≈ 1–2h。若 owner 另要求 cont-2h/cont-8h 资格档再加 +10h。不把 34h 冒充全部验收时间 |
+| **窗口 B** | FF lane 长稳认证真实 wall-clock ≈ **66–67h ≈ 2 天 18 小时**（连续授权占用）：probe/smoke/cont-smoke ≈ 0.2h + churn 2h/8h/24h rung 实测 ≈ 2.4/9.6/28.9h 合计 ≈41h（每 cycle ≈34s，34h 仅是 target 之和）+ cont-24h 24.0h + rung 间分析/恢复/间歇 ≈ 1–2h；owner 另要求 cont-2h/cont-8h 资格档再加 ≈ +10h。不把 34h 冒充全部验收时间（与开窗准入报告同一口径） |
 | 证据 | 窗口目录 `evidence/bmd-10.30.15.10/<date>-w2-bmd-01-<tag>/`，逐文件 sha256，绑定 exact commit/binary/DV/kernel |
+
+## 11. 窗口 A 执行前最终核对表（2026-12-12 版，GO/NO-GO）
+
+> #1–#5 为**开窗前**核对（任一 NO ⇒ 不开窗）；#6–#9 为**窗口内前四步**（任一失败
+> 即按各自门中止，不停生产/不开窗）；#10–#15 为窗口内执行项，失败语义见 §9。
+
+| # | 核对项 | 判据 | 状态 |
+|---|---|---|---|
+| 1 | owner 授权 | 窗口 A 起止时间 + 可停业务清单 + 现场联系人 + 播出安全确认 | **待 owner（唯一阻塞）** |
+| 2 | 候选冻结未变 | source `fc7abfa8…`、binary `e2f88617…`、归档 `bbd0deb7…`（BMD 现场重算，不引用历史值） | 已冻结 |
+| 3 | 工具 exact-HEAD | r64-probe 四件 + ops/standalone 两件 sha256 == main HEAD；exact-HEAD CI 全绿 | 本修订后复验 |
+| 4 | 安装/切换/回滚负例 | `install-failure-matrix.sh` 全绿：staged 成功不切 current、promote 失败/篡改不切换、重装拒绝、双向回滚 | **53/53**（2026-12-12，GNU/Linux 实测） |
+| 5 | 端口门 fail-closed | 端口占用（v4/IPv6、双端口）、`ss` 缺失、`ss` 失败一律拒绝；无端占用一律拒绝；无关端口放行 | **11/11**（2026-12-12） |
+| 6 | 备份可读 | §1.2 第 7 步四门全绿（失败 ⇒ 不停生产） | 窗口内第 1 步 |
+| 7 | runner 离线 | `vbmf-bmd-media` 不活跃；每次 rung/首验前复查 | 窗口内 §2-0 |
+| 8 | 端口/设备释放 | 停产后无 :8080/:50051 监听、无 ffmpeg/gst 残留、无 blackmagic fd | 窗口内 §2-3 |
+| 9 | protected output | 重建成功 + **现场实际看到** device-2 画面（不可见即不开窗） | 窗口内 §3 |
+| 10 | staged 安装与激活前校验 | §4.2–§4.4：current 全程指生产；六环 + 字节核对全过；失败 ⇒ §9 退出（无需回滚动作） | 窗口内 §4 |
+| 11 | harness 首验端口门 | §5.0 首行 FREE 门（PORTS_HELD_BEFORE_HARNESS 即中止） | 窗口内 §5.0 |
+| 12 | 工具链真机首验 | probe→smoke→cont-smoke 全链路通过；工具缺陷 ⇒ 缺陷流程（main 修复 + CI + 重同步），不硬跑 | 窗口内 §5.0 |
+| 13 | 候选就绪 | systemd 启动 + readiness = state∈{Ready,Capturing} 且 devices==3 | 窗口内 §5 |
+| 14 | 回滚双向 | 旧版可回（/health Ready + 控制面一致）→ 再切候选同门（停止→确认释放→切换→启动） | 窗口内 §6 |
+| 15 | 恢复生产 | `switch-current.sh 0.1.0-885b766` + 启动 + readiness + 现场确认播出正常 | 窗口内 §8 |
+
+> GO 判定：#1–#5 全部满足（#3 在本修订 exact-HEAD CI 绿后成立）→ 等 owner 给
+> #1 即可开窗；窗口内 #6–#9 顺序全绿才进入部署段。

@@ -6,6 +6,8 @@
 #   * provenance mismatch（shortsha 非前缀）      → 拒装，正式目录不出现
 #   * build failure                              → 拒装，正式目录不出现，staging 清理
 #   * manifest/provenance 篡改（switch 面）      → 拒绝切换（伪造 tag 不能成为 Authority）
+#   * --no-activate 阶段安装成功                  → final dir 完整但 current **不变**；
+#     只有显式 switch-current.sh（provenance 复核）才切换 —— 校验失败不切换
 #   * 全部失败路径上 current 不变、无 .staging-* 残留
 #   * 成功安装后 final dir 完整（manifest/digest 逐字段复核）
 #   * 重装同 tag 拒绝且旧目录字节不变
@@ -154,6 +156,35 @@ expect_fail "switch refused: nonexistent version" TESTENV bash "$SWITCH" "9.9.9-
 expect_ok "rollback switch to 0.1.0" TESTENV bash "$SWITCH" "$TAG"
 expect_true "current -> 0.1.0 after rollback" current_points_to "$TAG"
 expect_ok "switch forward to 0.2.0 again" TESTENV bash "$SWITCH" "$TAG2"
+
+# --- --no-activate 阶段安装（W2-BMD-01 开窗序）：安装成功也不触碰 current ---
+# （开窗序 = 非激活安装 → sha256/provenance 校验 → switch-current.sh 显式 promote；
+#   任何校验失败 ⇒ current 保持指向上一版本 —— 安装面本身结构性保证前半段）
+TAG3="0.3.0-$SHORT"
+expect_ok "staged install (--no-activate) succeeds" TESTENV bash "$INSTALL" --no-activate "$ARCHIVE" "$TAG3" ci-staged
+expect_true "staged: final dir has binary" test -x "$ROOT/$TAG3/bin/media-agent"
+expect_true "staged: manifest digest == actual binary" \
+  test "$(sed -n 's/.*"media_agent_sha256": "\([^"]*\)".*/\1/p' "$ROOT/$TAG3/install-manifest.json")" = "$(sha256sum "$ROOT/$TAG3/bin/media-agent" | awk '{print $1}')"
+expect_true "staged success: current UNCHANGED (still 0.2.0)" current_points_to "$TAG2"
+expect_true "staged success: no staging residue" no_staging_residue
+# promote 失败路径：篡改 staged 目录 → switch-current 拒绝、current 不变
+cp -a "$ROOT/$TAG3" "$ROOT/tamper-staged"
+printf 'X' >> "$ROOT/tamper-staged/bin/media-agent"
+expect_fail "promote refused: staged binary tampered" TESTENV bash "$SWITCH" tamper-staged
+expect_true "tampered staged refusal: current unchanged" current_points_to "$TAG2"
+# promote 成功路径：只有显式 switch-current.sh 才切换
+expect_ok "explicit promote switches current" TESTENV bash "$SWITCH" "$TAG3"
+expect_true "current -> 0.3.0 after promote" current_points_to "$TAG3"
+# 阶段安装失败路径：构建失败 → 正式目录不出现、staging 清理、current 不变
+expect_fail "staged install build failure refused" \
+  TESTENV STUB_CARGO_FAIL=1 bash "$INSTALL" --no-activate "$ARCHIVE" "0.4.0-$SHORT" ci-staged
+expect_true "staged build failure: final dir absent" dir_absent "0.4.0-$SHORT"
+expect_true "staged build failure: no staging residue" no_staging_residue
+expect_true "staged build failure: current unchanged" current_points_to "$TAG3"
+# staged 流程下的回滚：switch-current 指回旧版本（provenance 同样复核）
+expect_ok "rollback switch back to 0.1.0 (staged flow)" TESTENV bash "$SWITCH" "$TAG"
+expect_true "current -> 0.1.0 after staged-flow rollback" current_points_to "$TAG"
+expect_ok "restore forward to 0.2.0" TESTENV bash "$SWITCH" "$TAG2"
 
 echo
 echo "=== SE-01B-FIX failure matrix: PASS=$PASS FAIL=$FAIL (HEAD=$FULL tag=$TAG) ==="

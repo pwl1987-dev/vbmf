@@ -13,7 +13,7 @@
 
 ## 1. Current Phase
 
-**W2 软件面已收口；W2-BMD-01 预检+FF lane 工具 v1.1 终审准入完成；owner 已确认 D1–D5，等窗口时间与现场安全确认开窗口 A。**
+**W2 软件面已收口；W2-BMD-01 预检+FF lane 工具 v1.1 终审准入完成；2026-12-12 开窗前执行时序缺陷两处已关闭（WINDOW A GO）；owner 已确认 D1–D5，等窗口时间与现场安全确认开窗口 A。**
 
 - 产品定位不变：Broadcast Runtime / Fabric；standalone first；与 `media-digital-*` compatible, not dependent；
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
@@ -125,6 +125,28 @@
 - FF lane churn 阶梯资格档在 BMD 上从未端到端执行过（此前 MODE bug；已修，但
   smoke 链路真机验证也留窗口 A 首项执行）。
 
+**开窗前执行时序修订（2026-12-12，owner 复核 WINDOW-PLAN 后指令关闭两处缺陷）**：
+- 缺陷 1（安装/切换时序）：`ops/standalone/install.sh` 落成后自动切 current，
+  WINDOW-PLAN §4.4 声称的"切 current 之前字节核对"不成立。修复：新增
+  `--no-activate` 阶段安装（落成版本目录后不触碰 current，默认行为不变）；
+  开窗序改为 非激活安装 → sha256/provenance 校验 → `switch-current.sh` 显式
+  promote（脚本自带 provenance 复核，任何不符拒绝切换、current 不变）。
+- 缺陷 2（端口争用时序）：§5/§6 结束时 systemd 候选服务持 8080/50051，而 harness
+  preflight 要求端口空闲，无显式过渡。修复：WINDOW-PLAN §5 端口所有权状态机
+  （FREE⇄CANDIDATE，每次转换 停止→确认释放→启动→确认就绪）+ §5.0 工具链真机
+  首验提前到 promote 后、systemd 首次启动前（端口天然 FREE）+ §7.2 窗口 B 准入序；
+  同时把 wrapper/driver 端口门从"ss 缺失即静默跳过"收紧为 fail-closed（无法验证
+  端口空闲 ⇒ 拒绝；BMD 行为不变）。
+- 隔离负例证据：installer 矩阵 53/53（AIOS-DEV-01 GNU/Linux 实测：staged 成功不切
+  current、promote 篡改拒绝不切换、staged 构建失败无残留、双向回滚）；端口门矩阵
+  11/11（macOS：:8080/:50051 v4/IPv6 占用拒绝、ss 缺失/失败 fail-closed、无关端口
+  放行、wrapper+driver 双层各自验证）。两者已接入 CI `v3-harness-tooling`。
+- WINDOW-PLAN 同步修订：§4 staged 流程、§5 状态机+§5.0 首验、§7.2 准入序、
+  §10 窗口 B 预算统一 ≈66–67h 真实 wall-clock（churn 实测 ≈41h + cont-24h 24h，
+  34h 仅 target 之和）、新增 §11 窗口 A 执行前最终核对表（15 项 GO/NO-GO）。
+- **改动边界**：v3 冻结链五文件字节不动；FF v1.1 判据三文件（collector/analyzer/
+  analyzer 测试）字节不动；产品 Runtime 零改动；候选 binary SHA 不变。
+
 **验收**：每包独立 commit/push；BMD 软件矩阵 + 无硬件隔离证据已入
 `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/`；exact-HEAD CI 以最新 HEAD 为准（见 §7）。
 
@@ -133,12 +155,16 @@
 
 1. **owner 给出窗口 A 具体起止时间 + 现场播出安全确认**（输出路由、可停业务、现场联系人；
    D1–D5 已于 2026-12-11 全部确认）。未获时间与现场确认前不执行任何生产停机/硬件操作。
-2. **窗口 A**（≈4–6h）按 `WINDOW-PLAN.md` §1–§6：备份（校验失败即不开窗）→ runner 让位 →
-   停生产 → protected output 重建（新 PID + 现场看到 device-2 画面）→ 候选部署/provenance
-   六环 + staging 字节核对 → readiness（实际 Runtime 状态）→ 短程实机矩阵（无信号项 NOT_RUN）
-   → probe/smoke/cont-smoke 真机链路 → 故障恢复 → 回滚演练（双向）→ 恢复原生产状态 → 提交证据。
-3. **窗口 A 通过后 owner 定窗口 B**（≈60h）：WINDOW-PLAN §7.2 —— probe→smoke→cont-smoke→
-   2h→8h→24h→cont-24h（churn 与持续运行结论分开表述）；结束后回滚或正式发布裁决。
+2. **窗口 A**（≈4–6h）按 `WINDOW-PLAN.md` §1–§6 + §11 核对表：备份（校验失败即不开窗）→
+   runner 让位 → 停生产 → protected output 重建（新 PID + 现场看到 device-2 画面）→
+   候选非激活安装 `--no-activate` → 激活前字节/provenance 校验（失败即 §9 退出，无需回滚）→
+   显式 promote → §5.0 probe/smoke/cont-smoke 真机首验（端口 FREE，systemd 首启之前）→
+   systemd 启动 + readiness（实际 Runtime 状态）→ 短程实机矩阵（无信号项 NOT_RUN）→
+   故障恢复 → 回滚演练（双向）→ 恢复原生产状态 → 提交证据。
+3. **窗口 A 通过后 owner 定窗口 B**（真实 wall-clock ≈66–67h；churn rung 实测 ≈41h +
+   cont-24h 24h，34h 仅 target 之和）：WINDOW-PLAN §7.2 准入序（备份复核→停生产→释放门→
+   promote→端口 FREE 才 rung）——probe→smoke→cont-smoke→2h→8h→24h→cont-24h
+   （churn 与持续运行结论分开表述）；结束后回滚或正式发布裁决。
 4. 残余架构裁决不变：受控 force-release、GStreamer HLS start-number/ENDLIST、control-plane/
    doc-consistency required 升格、PR #116 parked。未获窗口前不启动。
 
@@ -303,6 +329,7 @@ CI 事实记录：
 | 13 | `W2-BMD-01` 预检（制品/环境/隔离冒烟/窗口清单） | DONE | `2026-12-11-w2-bmd-01-preflight/`；生产未动 |
 | 14 | `W2-BMD-01` FF lane 验收工具 v1.1（终审准入补强：连续媒体档 + 子进程资源判据 + MODE bug 修复） | DONE | 40 例反例 ALL PASS；阈值冻结于 FFMPEG-LANE-V1 §7；Runtime 零改动；CI 以本 HEAD 为准 |
 | 15 | `W2-BMD-01` 实机窗口（部署/短程/回滚/长稳） | BLOCKED | D1–D5 已确认；等 owner 窗口 A 时间 + 现场播出安全确认 |
+| 17 | `W2-BMD-01` 开窗前执行时序修订（staged 安装/promote + 端口 fail-closed + WINDOW-PLAN §5 状态机/§11 核对表/§10 预算 66–67h） | DONE | installer 矩阵 53/53（GNU/Linux）+ 端口门 11/11；v3 链与 FF 判据字节不动；Runtime 零改动；CI 以本 HEAD 为准 |
 | 16 | 长稳 lane 裁决（GStreamer v3 vs FFmpeg lane） | RESOLVED | D1=A（2026-12-11 owner 确认）；执行 WINDOW-PLAN §7.2 |
 | — | Backlog：force-release / GStreamer HLS / ENDLIST / control-plane required / 全量 docs required | BACKLOG | 产品/架构/owner 裁决 |
 
@@ -319,6 +346,10 @@ CI 事实记录：
    diagnostic，不能绑定生产 `e2f88617` FFmpeg release；不得用其结果替代生产 binary 稳定性。
 5. 候选制品：source `fc7abfa`、release `e2f88617…`、gates `8e2736d0…`、归档 `bbd0deb7…`、
    候选 Fastify `f1efe8d7…` / Web `c42cbc68…`。生产回滚 `0.1.0-885b766` / `564a6d95…`。
+   **窗口内部署必须用 `install.sh --no-activate` + `switch-current.sh` 显式 promote**：
+   `ops/standalone/{install.sh,switch-current.sh}` 须与 main exact-HEAD sha256 一致
+   （候选工作区 fc7abfa 里的旧副本没有 `--no-activate`，不得沿用）；8080/50051 遵守
+   WINDOW-PLAN §5 端口状态机（harness rung 只在 FREE 执行）。
 6. 无硬件验证可继续用隔离端口（如 `18080/18051/19351`）与隔离 compose；不得替换生产
    `/opt/vbmf/current`、不得改 `/home/lytv/main-20261124`、不得动 `/opt/vbmf-dev/repo`。
 7. 不合并/不关闭/不改写 PR #116；不清理 Git 历史；不 force push；不新建临时开发分支。

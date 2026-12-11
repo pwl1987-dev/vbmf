@@ -69,13 +69,15 @@ fi
 
 # ── 0. 双层 fail-closed: wrapper 与 driver 各自独立检查端口与 protected 输出 ──
 # （防止绕过 wrapper 直接调驱动把候选实例拉进生产端口冲突; 生产运行中 ⇒ 拒绝启动）
-if command -v ss >/dev/null 2>&1; then
-  PORTS_LISTEN="$(ss -ltn 2>/dev/null || true)"
-  # shellcheck disable=SC2254  # 需要逐项匹配 8080/50051 监听形态
-  if [[ "$PORTS_LISTEN" =~ :(8080|50051)([[:space:]]|$) ]]; then
-    echo "driver preflight failed: 8080/50051 already listening (production must be stopped)" >&2
-    exit 2
-  fi
+if ! command -v ss >/dev/null 2>&1; then
+  echo "driver preflight failed: ss unavailable, cannot verify 8080/50051 are free (fail-closed)" >&2
+  exit 2
+fi
+PORTS_LISTEN="$(ss -ltn)" || { echo "driver preflight failed: ss -ltn failed (fail-closed)" >&2; exit 2; }
+# shellcheck disable=SC2254  # 需要逐项匹配 8080/50051 监听形态
+if [[ "$PORTS_LISTEN" =~ :(8080|50051)([[:space:]]|$) ]]; then
+  echo "driver preflight failed: 8080/50051 already listening (production must be stopped)" >&2
+  exit 2
 fi
 test -r "/proc/$PROTECTED_PID/cmdline" || { echo "protected device pid missing: $PROTECTED_PID" >&2; exit 2; }
 PROTECTED_CMD="$(tr '\0' ' ' < "/proc/$PROTECTED_PID/cmdline")"
