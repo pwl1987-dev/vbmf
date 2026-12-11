@@ -1,0 +1,117 @@
+# PR-STAB-01-FF v1 — FFmpeg 生产 lane 长稳验收契约（v1）
+
+> 状态：**TOOLING READY — 未执行任何资格档**。本文档定义将 v3 冻结验收口径应用于
+> 生产 FFmpeg release binary（候选 `fc7abfa`，binary `e2f88617…`）的 lane 映射。
+> v3 冻结链（`run-long-v3.sh` / `r64-stability-long.sh` / `collect-long-v3.py` /
+> `analyze-long-v3.py`）**字节不动**；本 lane 全部为新增文件。
+>
+> 对应 W2-BMD-01 预检 F1/D1：v3 只能绑定 GStreamer 诊断 binary，不能绑定生产
+> FFmpeg release。本 lane 是 D1=A（新增 FFmpeg lane 验收工具）的实现。**在 owner
+> 明确授权维护窗口之前不得执行任何 rung**（fail-closed preflight 结构性保证）。
+
+## 1. 为什么不能直接复用 v3（承重事实）
+
+1. v3 基础驱动固定 `scripts/build-bmd.sh`（`bmd,gstreamer` debug）+ 诊断模式自动
+   管线；生产候选是 `bmd,ffmpeg-backend` release（无诊断管线）。
+2. 生产模式 `/api/v1/*` 命令/查询面 503（诚实缺席）；命令面在
+   `/internal/v1/agent`（JSON-RPC，`MEDIA_AGENT_RPC_BIND`）。
+3. 生产 FFmpeg 组合**没有 switch plane**：`switch_program` 按不可用拒绝、
+   `program_switch` 投影诚实缺席（`bin/media-agent.rs` 生产组合不含
+   `ProgramExecutionRuntime`；那是 GStreamer 桥接路径专属）。
+4. FF lane 无执行组 watchdog（GStreamer 专属），无 `watchdog 活体观测行`。
+
+## 2. Cycle 语义映射（v3 → FF lane）
+
+| | v3（GStreamer 诊断） | FF v1（FFmpeg 生产） |
+|---|---|---|
+| 会话形态 | 常驻单会话（诊断自动创建，2 诊断输入） | 每 cycle 一次完整生命周期：`start_session`（2 个授权 SDI 输入 → hls sink）→ dwell 28s（帧推进）→ `stop_session` → released |
+| 每周期动作 | `switch_program` A/B 交替 | start/stop 全生命周期 + 每 REPLAY_EVERY 周期同 `command_id` 重复派发（幂等 replayed） |
+| 命令面 | HTTP `/api/v1/commands` | JSON-RPC `command.dispatch` |
+| 回读 | `/api/v1/runtime` `program_switch` | JSON-RPC `runtime.query`（session phase/resources）+ `/health`（state/pipelines frames） |
+
+周期耗时 ≈ DWELL+6s ≥ v3 的 DWELL+2s；rung 档位循环数不变（256/1019/3055），
+真实 wall-clock 只会比 v3 更长，绝不缩短。
+
+## 3. 判据映射表（阈值逐字冻结）
+
+### 3.1 逐字保留（公式与阈值与 v3 完全相同）
+
+| 门 | 阈值（=v3） | 数据源 |
+|---|---|---|
+| `ff2_threads_bounded_oscillation` | max−min ≤ 4 | samples.csv threads |
+| `ff2_fd_bounded` | 末3均值 ≤ 首3均值+8 | samples.csv fd |
+| `ff2_rss_bounded` | 末1/3 ≤ 首1/3+50MB 且非单调；无效样本 fail-closed | samples.csv rss_kb |
+| `ff2_drops_clock_zero` | 全程 0 | dropped_bus_events / clock_lost_events |
+| `ff2_events_no_critical` | 抽样 projection critical=0 | events.txt |
+| `ff3_wallclock_duration` | span ≥ target（7200/28800/86400） | samples.csv ts |
+| `ff3_evidence_complete` | 行数=档位循环数且 cycle 连续 | samples.csv |
+| `ff3_rss_terminal_plateau` | 终半段 OLS 斜率 ≤ 1.0 MB/h | samples.csv |
+| `ff3_fd_highwater` | max ≤ 首10%中位+8 | samples.csv fd |
+| `ff3_replay_exact` | 数量=CYCLES/5 且全部 replayed | replays.jsonl |
+| `ff3_socket_bounded` | max ≤ base+4 且尾中位 ≤ base+2 | sidecar socket_fds |
+| `ff3_sidecar_coverage` | ≥ target−60s | sidecar ts |
+| `ff3_sidecar_timestamps_monotonic` | 原始序列严格递增 | sidecar ts |
+| `ff3_identity_pinned` | source_commit/binary/manifest sha256 均在 header.txt | ff-identity.json |
+| `ff3_protected_device_unchanged` | protected 前后 cmdline 一致且存活 | ff-postrun.json |
+| `--smoke` 规则 | 固定 120/6/5；仅容忍 rss_bounded；SMOKE_PASS_NOT_QUALIFICATION | 同 v3 |
+
+### 3.2 Lane 映射（v3 原信号在本 lane 不可测；门意图由 lane 真实信号保全）
+
+| v3 原门 | 不可测原因 | FF v1 替代 | 阈值 |
+|---|---|---|---|
+| `v2_switch_epoch_per_command_plus1` / `v2_switches_all_executed_preserved` / `v2_observed_tracks_per_command` | 无 switch plane | `ff3_start_all_executed` + `ff3_stop_all_executed` + `ff3_cycles_released_clean` | 计数=档位循环数，全部 executed；每周期 released+活跃会话=0+资源回 available |
+| `v2_watchdog_ticks_advancing` / `v3_watchdog_cadence`（≤30s） | 执行组 watchdog 为 GStreamer 专属 | `ff3_dual_face_latency` + `ff3_frames_advance_per_cycle` | 双面（health HTTP + runtime RPC）全 200、p99≤50ms、max≤500ms；每 cycle 帧 0<start<end |
+| `v3_sidecar_topology_constant`（devices=3, pipelines=3, sessions=1, inputs=2 冻结拓扑） | 拓扑随生命周期相位变化 | `ff3_sidecar_invariants`（devices==pin、drops=0）+ `ff3_children_bounded`（dwell 子进程==pin）+ `ff3_sidecar_state_valid`（state ∈ {Ready, Capturing}） | 拓扑 pin 来自 **REQUIRED** `--expected-topology-json`（probe 产出；无默认值） |
+| `v3_anatomy_*`（E4_INGEST_ANATOMY pad 探针、20-30帧/s） | GStreamer pad probe 专属 | `ff3_frames_advance_per_cycle` + dwell 实测帧率入证据（metrics） | 每 cycle 帧严格递增且 >0 |
+| `v3_stop_session_executed` / `v3_teardown_marker`（单次收尾 stop） | FF lane 每周期已各自 stop | `ff3_stop_all_executed` + `ff3_teardown_residue`（进程退场 + 8080/50051 关闭 + ffmpeg 残留=0）+ `ff3_driver_postrun_crosscheck`（独立第二记录者交叉核对） | 全部必须满足 |
+
+## 4. Fail-closed preflight（结构性，无 bypass 旗标）
+
+1. `PROTECTED_PID` **必填、无默认值**（v3 的 `992634` 默认在本 lane 结构性不存在）；
+   `/proc/<pid>/cmdline` 必须匹配 `*decklinkvideosink*device-number=2*`。
+2. `8080/50051` 必须空闲 ⇒ 生产 agent 运行时拒绝启动 ⇒ **只有窗口内可执行**。
+3. binary sha256 必须逐字节等于 `VBMF_FF_EXPECTED_BIN_SHA256`（候选 `e2f88617…`）。
+4. manifest `machine_id` == `VBMF_MACHINE_ID`（BMD `709ceacd…`）。
+5. 资格档必须携带 probe 产出的拓扑 pin；证据目录拒绝覆盖。
+6. probe 探针：无信号/无帧即失败（`§5 无信号登记 NOT_RUN`，绝不以 SelfTest 冒充）。
+
+## 5. 用法（窗口内执行顺序）
+
+```bash
+# 前置（窗口内、生产已停、protected output 已按冻结命令重建并记录新 PID）
+export SOURCE_COMMIT=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+export VBMF_FF_BIN=/opt/vbmf/<ver>/bin/media-agent
+export VBMF_FF_EXPECTED_BIN_SHA256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+export FF_BINDING_MANIFEST=/etc/vbmf/device-binding.json
+export VBMF_MACHINE_ID=709ceacda35847a6b61350397eef8a39
+export PROTECTED_PID=<重建后的真实 device-2 输出进程 PID>
+
+bash r64-probe/run-long-ffmpeg-v1.sh probe          # 单生命周期 + 拓扑钉扎
+export EXPECTED_TOPOLOGY=$HOME/a2-8-02i-evidence/<probe目录>/probe-topology.json
+bash r64-probe/run-long-ffmpeg-v1.sh smoke          # 工具链链路验证（非资格）
+bash r64-probe/run-long-ffmpeg-v1.sh 2h && \
+bash r64-probe/run-long-ffmpeg-v1.sh 8h && \
+bash r64-probe/run-long-ffmpeg-v1.sh 24h            # 资格阶梯 2h→8h→24h
+```
+
+证据根与 v3 相同：`$HOME/a2-8-02i-evidence/<date>-pr-stab-01-ff-v1-<rung>/`；
+分析结果 `ff-summary.json`；verdict 为 `PASS` / `SMOKE_PASS_NOT_QUALIFICATION` /
+`FAIL`（无 INCOMPLETE——本 lane 从一开始就只有严格模式）。
+
+## 6. 与 v3 的显式偏差清单（全部已在上文给出理由）
+
+1. 驱动为纯证据生产者；验收权威唯一在 analyzer（v3 驱动自带 v2 谓词 + wrapper
+   解析 driver FAIL 行）。
+2. 每周期完整会话生命周期替代常驻会话 + switch（生产 lane 无 switch 能力）。
+3. 命令/查询经生产内部控制面 JSON-RPC，不经诊断 HTTP 面。
+4. 无构建步骤（hash 钉死 release binary 替代 v3 的重建+md5 纪律）。
+5. 无 watchdog tick 计数（无该构件）；活性由双面连续性 + 每周期帧推进把关。
+6. 拓扑常量由 REQUIRED 显式 pin 替代 v3 的冻结常量。
+
+## 7. 长稳结果与 STABILITY VERIFIED 的关系
+
+- 本 lane PASS（2h→8h→24h）⇒ 生产 FFmpeg release binary 的 `STABILITY VERIFIED`
+  可以成立（lane 名义：PR-STAB-01-FF v1）。
+- GStreamer lane 的 v3 结果与 FF lane 结果**互不替代**（与 W2-BMD-01 §5
+  “不把 FFmpeg 认证结果扩展为 GStreamer 硬件认证”同一边界，反向同理）。
+- 本文档与工具不改变 v3 冻结语义，不改变任何保护策略，不在窗口前执行。

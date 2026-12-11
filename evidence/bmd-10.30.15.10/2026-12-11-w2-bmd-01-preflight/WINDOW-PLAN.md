@@ -233,11 +233,39 @@ bash r64-probe/run-long-v3.sh 2h
   `e2f88617` FFmpeg release；结果只能表述为 GStreamer acceptance lane stability。
 - 任何 Runtime 代码/二进制/环境变化 → 从 2h 重走，不拼接不同候选的长稳结果。
 
-### 7.2 若 D1 = FFmpeg 生产 lane
+### 7.2 若 D1 = FFmpeg 生产 lane（工具已建成：PR-STAB-01-FF v1）
 
-- 现有 v3 harness 不适用；需 owner 先批准新的 FFmpeg lane 验收工具/契约
-  （采集器、判据、真实 wall-clock、RSS/FD/topology、protected output、teardown）。
-- 在该工具审定前，**不得**用 GStreamer v3、短跑、SelfTest 或历史结果替代。
+> 工具已于 2026-12-11 建成并完成 fail-closed/线协议验证（证据：
+> `evidence/bmd-10.30.15.10/2026-12-11-ffmpeg-lane-tool/`；契约与判据映射：
+> `r64-probe/FFMPEG-LANE-V1.md`）。判据阈值逐字=v3；lane 差异=每 cycle 完整会话
+> 生命周期（生产组合无 switch plane，wire 实测）+ 双面活性门 + REQUIRED 拓扑 pin。
+> 本节执行序取代"工具审定"前置——owner 仍需批准 D1=A 后才执行。
+
+```bash
+cd /home/lytv/vbmf-candidates/ff-lane-v1   # 与仓库 r64-probe/ 同文件集（已部署）
+export SOURCE_COMMIT=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+export VBMF_FF_BIN=/opt/vbmf/0.1.0-fc7abfa/bin/media-agent   # provenance 六环完成后
+export VBMF_FF_EXPECTED_BIN_SHA256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+export FF_BINDING_MANIFEST=/etc/vbmf/device-binding.json
+export VBMF_MACHINE_ID=709ceacda35847a6b61350397eef8a39      # device-binding pin（注意≠v5 的 10.30.15.10 形态）
+export PROTECTED_PID=$(cat /run/vbmf-protected-output.pid)    # §3 重建后的真实 device-2 进程；无默认值
+
+bash run-long-ffmpeg-v1.sh probe     # 单生命周期 + 拓扑钉扎（无信号 ⇒ 如实失败，登记 NOT_RUN）
+export EXPECTED_TOPOLOGY=$HOME/a2-8-02i-evidence/<probe目录>/probe-topology.json
+bash run-long-ffmpeg-v1.sh smoke     # 工具链链路验证（非资格档）
+bash run-long-ffmpeg-v1.sh 2h && \
+bash run-long-ffmpeg-v1.sh 8h && \
+bash run-long-ffmpeg-v1.sh 24h       # 资格阶梯；同 binary/manifest/protected PID/环境
+```
+
+- 判据：`ff-summary.json` `FF_VERDICT PASS`（smoke 只能 `SMOKE_PASS_NOT_QUALIFICATION`）。
+  真实 wall-clock 7200/28800/86400s 下限；循环 256/1019/3055 不变；不缩短、不改阈值、
+  不忽略失败、不继承历史。
+- 候选目录（rung 前）：`mkdir -p ~/vbmf-candidates/ff-lane-v1 && cp` 仓库
+  `r64-probe/{run-long-ffmpeg-v1.sh,r64-stability-ffmpeg-v1.sh,collect-long-ffmpeg-v1.py,analyze-long-ffmpeg-v1.py}`
+  （sha256 见 evidence/…ffmpeg-lane-tool/SHA256SUMS.txt，逐字节一致）。
+- lane 名义：**PR-STAB-01-FF v1（FFmpeg 生产 lane）**；与 §7.1 GStreamer v3 结果互不替代。
+- 任何 Runtime 代码/二进制/环境变化 → 从 probe+smoke 重走，不拼接候选。
 
 ## 8. 窗口结束与生产恢复
 

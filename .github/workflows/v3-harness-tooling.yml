@@ -26,6 +26,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: v3 analyzer unit tests
         run: python3 r64-probe/test_analyze_long_v3.py
+      # PR-STAB-01-FF v1 (FFmpeg production lane) tooling: same discipline as
+      # the v3 lane — analyzer unit tests + byte-compile + shell syntax +
+      # shellcheck. Never runs the BMD qualification ladder here.
+      - name: ffmpeg-lane analyzer unit tests
+        run: python3 r64-probe/test_analyze_long_ffmpeg_v1.py
       # scripts/check_docs.py 曾因前缀剥离死循环使 G-DOC-READY 从未跑完, 而 CI 不调用
       # 该脚本 ⇒ 缺陷长期潜伏。此处固化其终止性回归测试; 终止性断言走 collect_covered_ids()
       # 直接喂合成 id, 故**不依赖 PyYAML**（runner 大概率没有）也不会空转。
@@ -46,7 +51,13 @@ jobs:
         run: bash scripts/ci/test-decklink-runtime-script.sh
       - name: v3 tooling byte-compile
         run: python3 -m py_compile r64-probe/collect-long-v3.py r64-probe/analyze-long-v3.py
+      - name: ffmpeg-lane tooling byte-compile
+        run: python3 -m py_compile r64-probe/collect-long-ffmpeg-v1.py r64-probe/analyze-long-ffmpeg-v1.py r64-probe/test_analyze_long_ffmpeg_v1.py
       - name: shell syntax (v3 runner + legacy driver)
         run: bash -n r64-probe/run-long-v3.sh && bash -n r64-probe/r64-stability-long.sh
+      - name: shell syntax (ffmpeg-lane runner + driver)
+        run: bash -n r64-probe/run-long-ffmpeg-v1.sh && bash -n r64-probe/r64-stability-ffmpeg-v1.sh
       - name: shellcheck (v3 runner)
         run: shellcheck r64-probe/run-long-v3.sh
+      - name: shellcheck (ffmpeg-lane runner + driver)
+        run: shellcheck r64-probe/run-long-ffmpeg-v1.sh r64-probe/r64-stability-ffmpeg-v1.sh

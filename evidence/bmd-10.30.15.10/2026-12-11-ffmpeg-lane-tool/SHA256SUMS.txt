@@ -1,0 +1,12 @@
+# 前4行: 在本目录执行 shasum -c 校验
+# r64-probe/ 开头的行: 在仓库根目录(/Users/pwl/code/vbmf)执行 shasum -c 校验
+d85d24915d86116780465f051bf8b82a0a68e6afe59e8a294ab034058d68b670  EVIDENCE.md
+6f5bc4ac4603690adfd5b147354f5d798123acca15228c0dbafe660659e1d623  wire-runtime-query-real-snapshot.json
+e9165119875ccca5aa1c643a8a4d41654eb55af1d2bac3e5b48712d3f3415791  logs/wire-validation-health.json
+e76dbfd4f99da62b20bc3672810ec4fd4bd6b8277588066080714c441805100b  logs/wire-validation-svc.log
+17823ea130ac38dfc85b1c23aaa4ed22343d496e0dbc32deba482cad63186c99  r64-probe/run-long-ffmpeg-v1.sh
+d8a19401f9036553bed234abfc601d0290ab2827938d95ff61d79f89f66d2c15  r64-probe/r64-stability-ffmpeg-v1.sh
+0ca0de3201501e1ee55f60043cbb5bc0c730c4f2eaa3efad98c6e4d25a6b83c9  r64-probe/collect-long-ffmpeg-v1.py
+95289fe3c5bbf9f75bd82b957fb6194964487824c2f48b1472e9cb8365315918  r64-probe/analyze-long-ffmpeg-v1.py
+78f642c06d7f574edc8307e40e49b7e3eb47bb1bb67348a0fcd6e92c208c070f  r64-probe/test_analyze_long_ffmpeg_v1.py
+4ae08c29276727511bf4eba6947de9f864517f1d56fbcd523c9a2325a370bf71  r64-probe/FFMPEG-LANE-V1.md
