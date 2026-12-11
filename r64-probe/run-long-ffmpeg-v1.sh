@@ -25,11 +25,20 @@ set -euo pipefail
 
 RUNG="${1:-}"
 SMOKE_FLAG=""
+LANE_MODE="churn"
 DEFAULT_TAG="pr-stab-01-ff-v1-${RUNG}"
 case "$RUNG" in
   2h) TARGET_SECONDS=7200; CYCLES=256 ;;
   8h) TARGET_SECONDS=28800; CYCLES=1019 ;;
   24h) TARGET_SECONDS=86400; CYCLES=3055 ;;
+  cont-2h) TARGET_SECONDS=7200; CYCLES=0; LANE_MODE="continuous" ;;
+  cont-8h) TARGET_SECONDS=28800; CYCLES=0; LANE_MODE="continuous" ;;
+  cont-24h) TARGET_SECONDS=86400; CYCLES=0; LANE_MODE="continuous" ;;
+  cont-smoke)
+    # continuous harness-smoke: one session held for 120s through the full
+    # driver -> collector -> analyzer -> teardown chain. Never a rung.
+    TARGET_SECONDS=120; CYCLES=0; SMOKE_FLAG="--smoke"; LANE_MODE="continuous"
+    DEFAULT_TAG="pr-stab-01-ff-v1-cont-smoke-$(date +%H%M%S)" ;;
   smoke)
     # harness-smoke-only: fixed 120s/6-cycle run of the full driver ->
     # collector -> analyzer -> teardown chain. Never a qualification rung.
@@ -41,9 +50,12 @@ case "$RUNG" in
     # which qualification rungs then REQUIRE.
     TARGET_SECONDS=0; CYCLES=0 ;;
   *)
-    echo "usage: $0 {2h|8h|24h|smoke|probe}" >&2
-    echo "  probe = single-lifecycle precondition check + topology pin (NOT a rung)" >&2
-    echo "  smoke = 120s/6-cycle harness toolchain check only, NOT a qualification rung" >&2
+    echo "usage: $0 {2h|8h|24h|cont-2h|cont-8h|cont-24h|smoke|cont-smoke|probe}" >&2
+    echo "  probe      = single-lifecycle precondition check + topology pin (NOT a rung)" >&2
+    echo "  smoke      = 120s/6-cycle churn harness toolchain check, NOT a qualification rung" >&2
+    echo "  2h/8h/24h  = churn qualification ladder (per-cycle session lifecycle)" >&2
+    echo "  cont-*     = sustained-media ladder (ONE session for the whole rung; no restarts)" >&2
+    echo "               cont-smoke is the 120s continuous toolchain check, NOT a rung" >&2
     exit 2 ;;
 esac
 
@@ -115,7 +127,12 @@ if [ -e "$EV" ] || [ -e "${EV}.driver.log" ] || [ -e "${EV}.driver.pid" ]; then
   exit 2
 fi
 mkdir -p "$EV"
-export EV MODE="$RUNG" TAG CYCLES DWELL REPLAY_EVERY \
+if [ "$LANE_MODE" = "continuous" ]; then
+  DRIVER_MODE="continuous"; CONT_SECONDS="$TARGET_SECONDS"
+else
+  DRIVER_MODE="$RUNG"   # probe|rung-style: driver treats any non probe/continuous value as a churn rung
+fi
+export EV MODE="$DRIVER_MODE" CONT_SECONDS TAG CYCLES DWELL REPLAY_EVERY \
   VBMF_FF_BIN FF_BINDING_MANIFEST VBMF_MACHINE_ID SOURCE_COMMIT \
   FF_BIN_SHA256="$ACTUAL_BIN_SHA"
 FF_MANIFEST_SHA256=$(sha256sum "$FF_BINDING_MANIFEST" | cut -d' ' -f1)
@@ -169,13 +186,23 @@ set -e
 echo "driver_rc=$DRIVER_RC collector_rc=$COLLECTOR_RC" > "$EV/ff-runner-status.txt"
 # shellcheck disable=SC2086  # SMOKE_FLAG is empty or the literal --smoke
 set +e
-python3 "$ANALYZER" "$EV" \
-  --target-seconds "$TARGET_SECONDS" \
-  --expected-cycles "$CYCLES" \
-  --replay-every "$REPLAY_EVERY" \
-  --expected-topology-json "$EXPECTED_TOPOLOGY" \
-  $SMOKE_FLAG \
-  --write-json
+if [ "$LANE_MODE" = "continuous" ]; then
+  python3 "$ANALYZER" "$EV" \
+    --lane-mode continuous \
+    --target-seconds "$TARGET_SECONDS" \
+    --dwell-seconds "$DWELL" \
+    --expected-topology-json "$EXPECTED_TOPOLOGY" \
+    $SMOKE_FLAG \
+    --write-json
+else
+  python3 "$ANALYZER" "$EV" \
+    --target-seconds "$TARGET_SECONDS" \
+    --expected-cycles "$CYCLES" \
+    --replay-every "$REPLAY_EVERY" \
+    --expected-topology-json "$EXPECTED_TOPOLOGY" \
+    $SMOKE_FLAG \
+    --write-json
+fi
 ANALYZER_RC=$?
 set -e
 

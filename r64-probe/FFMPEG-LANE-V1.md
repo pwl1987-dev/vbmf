@@ -1,4 +1,4 @@
-# PR-STAB-01-FF v1 — FFmpeg 生产 lane 长稳验收契约（v1）
+# PR-STAB-01-FF v1.1 — FFmpeg 生产 lane 长稳验收契约
 
 > 状态：**TOOLING READY — 未执行任何资格档**。本文档定义将 v3 冻结验收口径应用于
 > 生产 FFmpeg release binary（候选 `fc7abfa`，binary `e2f88617…`）的 lane 映射。
@@ -8,6 +8,15 @@
 > 对应 W2-BMD-01 预检 F1/D1：v3 只能绑定 GStreamer 诊断 binary，不能绑定生产
 > FFmpeg release。本 lane 是 D1=A（新增 FFmpeg lane 验收工具）的实现。**在 owner
 > 明确授权维护窗口之前不得执行任何 rung**（fail-closed preflight 结构性保证）。
+>
+> **v1.1（2026-12-11 终审准入检查）**：owner 准入核查确认 v1 只有 churn 负载
+> （每 cycle 完整生命周期），缺两块资格能力，已按最小增量补齐：
+> ①**连续媒体 lane**（`cont-*` rung：同一 session 持续整个 rung，无启停、无重建）
+> ——churn 只能证明会话翻新稳定性，不能证明持续播出稳定性，两者结论**分开表述**；
+> ②**真实 FFmpeg 子进程资源证据**（ff-children.csv 逐身份系列 + 进程树 RSS +
+> protected 中途存活）。全部新阈值在资格测试之前于本文 §5 固定。v1 的全部 churn
+> 判据不变；另修复 v1 预存 bug：wrapper 对资格档 export `MODE=$RUNG`（2h/8h/24h）
+> 而 driver 只认 `probe|rung` ⇒ 资格档此前无法端到端执行。
 
 ## 1. 为什么不能直接复用 v3（承重事实）
 
@@ -88,10 +97,12 @@ export PROTECTED_PID=<重建后的真实 device-2 输出进程 PID>
 
 bash r64-probe/run-long-ffmpeg-v1.sh probe          # 单生命周期 + 拓扑钉扎
 export EXPECTED_TOPOLOGY=$HOME/a2-8-02i-evidence/<probe目录>/probe-topology.json
-bash r64-probe/run-long-ffmpeg-v1.sh smoke          # 工具链链路验证（非资格）
+bash r64-probe/run-long-ffmpeg-v1.sh smoke          # churn 工具链链路验证（非资格）
+bash r64-probe/run-long-ffmpeg-v1.sh cont-smoke     # 连续档工具链链路验证（非资格）
 bash r64-probe/run-long-ffmpeg-v1.sh 2h && \
 bash r64-probe/run-long-ffmpeg-v1.sh 8h && \
-bash r64-probe/run-long-ffmpeg-v1.sh 24h            # 资格阶梯 2h→8h→24h
+bash r64-probe/run-long-ffmpeg-v1.sh 24h && \
+bash r64-probe/run-long-ffmpeg-v1.sh cont-24h       # 资格：churn 阶梯 + 连续档
 ```
 
 证据根与 v3 相同：`$HOME/a2-8-02i-evidence/<date>-pr-stab-01-ff-v1-<rung>/`；
@@ -102,16 +113,73 @@ bash r64-probe/run-long-ffmpeg-v1.sh 24h            # 资格阶梯 2h→8h→24h
 
 1. 驱动为纯证据生产者；验收权威唯一在 analyzer（v3 驱动自带 v2 谓词 + wrapper
    解析 driver FAIL 行）。
-2. 每周期完整会话生命周期替代常驻会话 + switch（生产 lane 无 switch 能力）。
+2. churn 档每周期完整会话生命周期替代常驻会话 + switch（生产 lane 无 switch
+   能力）；连续档（v1.1）恢复常驻单会话形态——单会话、无 switch、持续帧推进。
 3. 命令/查询经生产内部控制面 JSON-RPC，不经诊断 HTTP 面。
 4. 无构建步骤（hash 钉死 release binary 替代 v3 的重建+md5 纪律）。
-5. 无 watchdog tick 计数（无该构件）；活性由双面连续性 + 每周期帧推进把关。
+5. 无 watchdog tick 计数（无该构件）；活性由双面连续性 + 帧推进把关（churn 按
+   cycle，continuous 按间隔）。
 6. 拓扑常量由 REQUIRED 显式 pin 替代 v3 的冻结常量。
+7. **PTS 连续性在本 lane 不可测**（/health 只暴露逐 handle 帧计数器，无逐帧
+   PTS 回读）：帧计数严格递增是本 lane 的媒体推进信号；PTS 级停滞/回绕若发生
+   而帧计数仍在增长，则本 lane 探测不到——此为诚实缺席，登记为本 lane 边界。
 
-## 7. 长稳结果与 STABILITY VERIFIED 的关系
+## 7. v1.1 新增判据（阈值在资格测试之前冻结于此）
 
-- 本 lane PASS（2h→8h→24h）⇒ 生产 FFmpeg release binary 的 `STABILITY VERIFIED`
-  可以成立（lane 名义：PR-STAB-01-FF v1）。
+### 7.1 ff4 — FFmpeg 子进程资源（两种档位共用）
+
+数据源：`ff-children.csv`（逐样本逐子进程；身份 = `(pid, start_time)`，来自
+`/proc/<pid>/stat`，**PID 重用不会把两个进程并成一个系列**）与
+`ff-observations.csv` 新列 `ff_tree_rss_kb`（runtime + 全部 ffmpeg 子进程）。
+
+| 门 | 阈值（冻结） | 说明 |
+|---|---|---|
+| `ff4_child_series_present` | 活动窗内子进程样本 ≥1 | 缺失 ⇒ NOT_MEASURED ⇒ FAIL |
+| `ff4_tree_rss_terminal_plateau` | 终半段 OLS ≤ **1.0 MB/h**（与 agent 同一冻结限制，无放宽） | 树序列先做 **10 样本滚动均值**（≈5min@30s）再去斜率——子进程 RSS 带解码缓冲抖动，裸 OLS 会把抖动放大成假斜率；线性泄漏存活平滑，抖动归零。平滑窗与限制均在资格前固定 |
+| `ff4_child_rss_bounded` | 长寿命身份（窗口样本 ≥6）逐身份：末 1/3 ≤ 首 1/3 + **50MB** 且非单调（逐字 v2 形态）；无效样本 fail-closed | 短寿命身份计数入 note，不并入任何系列 |
+| `ff4_no_zombie_accumulation` | 任一身份连续 ≥**2** 个样本处于 Z 状态 ⇒ FAIL | 退出必须在一个采样节奏（30s）内被回收 |
+
+### 7.2 ff5 — 连续媒体连续性（仅 `--lane-mode continuous`）
+
+| 门 | 阈值（冻结） | 说明 |
+|---|---|---|
+| `ff5_single_session_identity` | 全部行同一非空 `session_uuid` | 会话换身（含故障恢复后重建）⇒ FAIL |
+| `ff5_phase_continuous_running` | 全部行 phase == running | 离开 running ⇒ FAIL |
+| `ff5_frames_advance_per_interval` | 每 DWELL 间隔 0 < Δframes（公式逐字同 churn） | 假存活/无帧/计数冻结 ⇒ FAIL |
+| `ff5_interval_continuity` | 相邻样本 ts 间隙 ≤ **3× DWELL**（84s） | 采样空洞 fail-closed，绝不插值 |
+| `ff5_no_unplanned_restart` | `continuity-events.jsonl` 为空 | 任何事件（身份变化/相位离开/帧停滞/运行时消亡/protected 失联/健康面不可读/子进程数变化）⇒ FAIL |
+| `ff4_children_count_constant` | 活动窗每样本 ff_children == 拓扑 pin | 连续档子进程集合恒定 |
+| `ff4_child_identity_continuity` | 每个子进程身份横跨整个活动窗（±**90s** 容差） | **FFmpeg 子进程中途重建 = 计划外媒体重启 ⇒ FAIL** |
+| `ff4_protected_alive_continuous` | 每样本 protected_alive == True | protected 中途失联 ⇒ FAIL（此前只有 before/after） |
+| `ff3_wallclock_duration` | 连续档下限 = target − **60s**（间隔行跨度 ≈ target−DWELL；与覆盖率容差一致） | 真实 wall-clock，不得缩短 |
+
+**计划外重启判定（冻结规则）**：连续档内任何会话/子进程身份变化、运行时消亡、
+帧停滞都由 driver 记入 `continuity-events.jsonl`，**采样继续、统计窗绝不重置**，
+资格档判定为 FAIL（无容忍清单）。唯一的计划内 stop 是 rung 收尾那次（响应入档
+`cont-stop-response.json`，失败记事件）。
+
+**持续运行认证 ≠ 反复启停认证**：churn 阶梯（2h/8h/24h，256/1019/3055 cycle）
+证明会话翻新/释放纪律；连续档（cont-24h 单 rung）证明同一媒体进程持续播出
+稳定性。两个结论在证据与报告中**分开表述，互不替代**；连续 24h rung 天然包含
+2h/8h 连续浸泡段，不另设 cont-2h/cont-8h 资格档（如 owner 要求再加 +10h）。
+
+### 7.3 连续档用法
+
+```bash
+bash run-long-ffmpeg-v1.sh cont-smoke   # 120s 单会话工具链链路验证（非资格）
+bash run-long-ffmpeg-v1.sh cont-24h     # 资格档：同一 session 持续 86400s
+```
+
+smoke 规则同 v3：仅容忍 `ff2_rss_bounded`；verdict `SMOKE_PASS_NOT_QUALIFICATION`。
+连续资格档 target ≥ 7200s（analyzer 拒绝更短的非 smoke 档）。
+
+## 8. 长稳结果与 STABILITY VERIFIED 的关系
+
+- churn 阶梯 PASS（2h→8h→24h）+ cont-24h PASS ⇒ 生产 FFmpeg release binary 的
+  `STABILITY VERIFIED` 可以成立，名义必须同时写明两种负载：
+  **PR-STAB-01-FF v1.1（FFmpeg 生产 lane；churn + sustained）**。
+- 只有 churn PASS 而无 cont-24h PASS ⇒ 只能表述"会话翻新稳定性 VERIFIED，
+  持续播出稳定性 NOT_VERIFIED"。
 - GStreamer lane 的 v3 结果与 FF lane 结果**互不替代**（与 W2-BMD-01 §5
-  “不把 FFmpeg 认证结果扩展为 GStreamer 硬件认证”同一边界，反向同理）。
+  "不把 FFmpeg 认证结果扩展为 GStreamer 硬件认证"同一边界，反向同理）。
 - 本文档与工具不改变 v3 冻结语义，不改变任何保护策略，不在窗口前执行。

@@ -20,6 +20,11 @@
 #   (wrapper asserts its sha256 before boot; header.txt records it).
 # - MODE=probe runs ONE lifecycle and writes probe-topology.json, which pins
 #   the analyzer's REQUIRED --expected-topology-json for qualification rungs.
+# - MODE=continuous (W2-BMD-01 v1.1) runs ONE session for CONT_SECONDS:
+#   sustained-media acceptance. No start/stop cycles, no replays — the same
+#   media session must hold the whole rung. Soak-phase anomalies are recorded
+#   to continuity-events.jsonl and sampling CONTINUES (never resets the stats
+#   window); the analyzer judges the full window under frozen rules.
 # - This driver is an evidence producer only: every acceptance predicate lives
 #   in analyze-long-ffmpeg-v1.py (threshold values copied verbatim from v3).
 # - The FF lane has no execution-group watchdog (GStreamer-only construct), so
@@ -45,14 +50,21 @@ PROTECTED_PID="${PROTECTED_PID:?PROTECTED_PID is required (real protected device
 [ -d "$EV" ] || { echo "evidence dir missing: $EV" >&2; exit 2; }
 [ -x "$VBMF_FF_BIN" ] || { echo "binary not executable: $VBMF_FF_BIN" >&2; exit 2; }
 [ -r "$FF_BINDING_MANIFEST" ] || { echo "manifest not readable: $FF_BINDING_MANIFEST" >&2; exit 2; }
-if [ "$MODE" = "rung" ]; then
+if [ "$MODE" = "probe" ]; then
+  :
+elif [ "$MODE" = "continuous" ]; then
+  : "${CONT_SECONDS:?CONT_SECONDS is required in continuous mode}"
+  case "$CONT_SECONDS" in ''|*[!0-9]*) echo "bad CONT_SECONDS=$CONT_SECONDS" >&2; exit 2;; esac
+  case "$DWELL" in ''|*[!0-9]*) echo "bad DWELL=$DWELL" >&2; exit 2;; esac
+  [ "$CONT_SECONDS" -ge 120 ] || { echo "CONT_SECONDS>=120 required" >&2; exit 2; }
+else
+  # Any other MODE value is a churn rung (rung/smoke/2h/8h/24h — the wrapper
+  # exports MODE=$RUNG; only probe/continuous are special).
   case "$CYCLES" in ''|*[!0-9]*) echo "bad CYCLES=$CYCLES" >&2; exit 2;; esac
   case "$DWELL" in ''|*[!0-9]*) echo "bad DWELL=$DWELL" >&2; exit 2;; esac
   case "$REPLAY_EVERY" in ''|*[!0-9]*) echo "bad REPLAY_EVERY=$REPLAY_EVERY" >&2; exit 2;; esac
   [ "$CYCLES" -ge 6 ] || { echo "CYCLES>=6 required" >&2; exit 2; }
   [ "$REPLAY_EVERY" -ge 1 ] || { echo "REPLAY_EVERY>=1 required" >&2; exit 2; }
-else
-  [ "$MODE" = "probe" ] || { echo "bad MODE=$MODE (probe|rung)" >&2; exit 2; }
 fi
 
 # ── 0. 双层 fail-closed: wrapper 与 driver 各自独立检查端口与 protected 输出 ──
@@ -84,6 +96,7 @@ esac
   echo "machine_id=$VBMF_MACHINE_ID"
   echo "rpc_bind=$RPC_BIND"
   echo "cycles=$CYCLES dwell=${DWELL}s replay_every=$REPLAY_EVERY"
+  echo "cont_seconds=${CONT_SECONDS:-n/a} (continuous mode holds ONE session for this many seconds)"
   echo "protected_pid=$PROTECTED_PID"
   echo "predicate=acceptance lives in analyze-long-ffmpeg-v1.py (thresholds copied verbatim from v3); driver is evidence-producer only"
 } > "$EV/header.txt"
@@ -215,6 +228,28 @@ PYEOF
 }
 
 INTENT_TARGET=''
+
+EVAPPS=''  # set per mode before sampling begins
+
+sample_events() { # sparse /events projection sample → $EVAPPS (destructive drain is honest)
+  python3 - "$RPC_BIND" >> "$EVAPPS" <<'PYEOF'
+import json, time, urllib.request
+body = json.dumps({"jsonrpc": "2.0", "method": "events.projection", "id": 9}).encode()
+req = urllib.request.Request(f"http://{sys.argv[1]}/internal/v1/agent", data=body,
+                             headers={"Content-Type": "application/json"}, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        j = json.load(r).get("result") or {}
+except Exception as e:
+    j = {"error": str(e)}
+print("t=%s total=%s critical=%s kinds=%s" % (time.strftime("%H:%M:%S"),
+      j.get("total"), j.get("has_critical"), json.dumps(j.get("kind_counts"), ensure_ascii=False)))
+PYEOF
+}
+
+cont_event() { # cont_event <kind> <detail> → continuity-events.jsonl (soak anomaly record; never resets sampling)
+  printf '{"ts":%s,"event":"%s","detail":"%s"}\n' "$(date +%s)" "$1" "$2" >> "${CONT_EVENTS:?CONT_EVENTS required}"
+}
 
 build_intent_target() { # deterministic dual-input intent (identical bytes on replay)
   INTENT_TARGET=$(python3 - "$INPUT_A" "$INPUT_B" <<'PYEOF'
@@ -456,6 +491,8 @@ fail_fast() { # fail_fast <reason>
   exit 2
 }
 
+# churn 循环仅用于非 continuous 档（continuous 在下方 §4c 自己的块里）
+if [ "$MODE" != "continuous" ]; then
 for c in $(seq 1 "$CYCLES"); do
   CID_S=$(start_session)
   printf '%s\n' "$RESP_LAST" >> "$LOGS"
@@ -492,22 +529,89 @@ for c in $(seq 1 "$CYCLES"); do
   echo "$c,$(date +%s),$RSS,$FD,$THR,$DROP,$CLK,$CHILDREN_DWELL,$F_START,$F_END,$ACTIVE_END,released,$RES_OK" >> "$SAMP"
   # /events 稀疏采样（每 2 周期≈70s 一次·破坏性 drain 如实注明）
   if [ $((c % 2)) -eq 0 ]; then
-    python3 - "$RPC_BIND" >> "$EVAPPS" <<'PYEOF'
-import json, time, urllib.request
-body = json.dumps({"jsonrpc": "2.0", "method": "events.projection", "id": 9}).encode()
-req = urllib.request.Request(f"http://{sys.argv[1]}/internal/v1/agent", data=body,
-                             headers={"Content-Type": "application/json"}, method="POST")
-try:
-    with urllib.request.urlopen(req, timeout=30) as r:
-        j = json.load(r).get("result") or {}
-except Exception as e:
-    j = {"error": str(e)}
-print("t=%s total=%s critical=%s kinds=%s" % (time.strftime("%H:%M:%S"),
-      j.get("total"), j.get("has_critical"), json.dumps(j.get("kind_counts"), ensure_ascii=False)))
-PYEOF
+    sample_events
   fi
   sleep 1
 done
+fi  # end churn loop (non-continuous modes only)
+
+if [ "$MODE" = "continuous" ]; then
+  # ── 4c. 连续媒体档: 单会话持续 CONT_SECONDS（v1.1 新增负载形态）──
+  # 同一 session/pipeline 全程持有；无启停、无 replay。异常（会话换身、相位
+  # 离开 running、帧停滞、运行时消亡、protected 失联）只记录事件，采样继续、
+  # 统计窗绝不重置——判定权在 analyzer（资格档任何事件 ⇒ FAIL）。
+  # 计划内收尾 stop（本块末尾）是唯一的 stop，不计入异常。
+  CONT_EVENTS="$EV/continuity-events.jsonl"; : > "$CONT_EVENTS"
+  SAMP="$EV/samples.csv"
+  echo "interval,ts,rss_kb,fd,threads,dropped,clock_lost,ff_children_dwell,frames_v_start,frames_v_end,session_uuid,phase" > "$SAMP"
+  CID_S=$(start_session)
+  S_STATUS=$(status_of "$RESP_LAST")
+  [ "$S_STATUS" = "executed" ] || fail_fast "continuous start_session not executed: $S_STATUS"
+  echo "$RESP_LAST" > "$EV/cont-start-response.json"
+  wait_phase running 60 || fail_fast "continuous session not running in 60s"
+  BASE_UUID=$(active_session_uuid) || fail_fast "continuous active session uuid unavailable"
+
+  T0=$(date +%s)
+  k=0
+  PREV_F=$(health_frames)
+  BASE_CHILDREN=''
+  RUNTIME_GONE=0
+  while :; do
+    sleep "$DWELL"
+    now=$(date +%s)
+    [ $((now - T0)) -ge "$CONT_SECONDS" ] && break
+    k=$((k + 1))
+    F_END=$(health_frames)
+    RSS=''; FD=''; THR=''
+    if [ "$RUNTIME_GONE" -eq 0 ]; then
+      RSS=$(awk '/VmRSS/{print $2}' "/proc/$SVC_PID/status" 2>/dev/null)
+      # shellcheck disable=SC2012  # procfs fd 条目瞬态, 仅计数不解析文件名
+      FD=$(ls "/proc/$SVC_PID/fd" 2>/dev/null | wc -l | tr -d ' ')
+      THR=$(awk '/Threads/{print $2}' "/proc/$SVC_PID/status" 2>/dev/null)
+      if [ -z "$RSS" ] || [ -z "$FD" ] || [ -z "$THR" ]; then
+        RUNTIME_GONE=1
+        cont_event runtime_absent "pid=$SVC_PID /proc sample missing; sampling continues without media rows"
+      fi
+    fi
+    H=$(curl -s --max-time 5 http://127.0.0.1:8080/health)
+    DROP=$(printf '%s' "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("dropped_bus_events"))' 2>/dev/null)
+    CLK=$(printf '%s' "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("clock_lost_events"))' 2>/dev/null)
+    [ -n "$DROP" ] && [ -n "$CLK" ] || cont_event health_unparsable "interval=$k health face unreadable"
+    SESSION_NOW=''; PHASE='unknown'
+    if rpc_query "$EV/.phase-probe.json"; then
+      SESSION_NOW=$(active_session_uuid) || SESSION_NOW=''
+      if grep -Eq '"phase":"running"' "$EV/.phase-probe.json" 2>/dev/null; then PHASE=running; else PHASE=other; fi
+    else
+      cont_event runtime_query_failed "interval=$k"
+    fi
+    [ "$SESSION_NOW" = "$BASE_UUID" ] || cont_event session_identity_changed "expected=$BASE_UUID got=$SESSION_NOW"
+    [ "$PHASE" = "running" ] || cont_event phase_not_running "interval=$k phase=$PHASE"
+    CHILDREN=$(ff_children)
+    [ -n "$BASE_CHILDREN" ] || BASE_CHILDREN="$CHILDREN"
+    [ "$CHILDREN" = "$BASE_CHILDREN" ] || cont_event children_count_changed "base=$BASE_CHILDREN now=$CHILDREN"
+    kill -0 "$PROTECTED_PID" 2>/dev/null || cont_event protected_output_lost "pid=$PROTECTED_PID"
+    # 运行时已消亡: 不再产媒体行（采样缺失由 analyzer 覆盖率/连续性门如实暴露）
+    [ "$RUNTIME_GONE" -eq 0 ] || continue
+    [ "$F_END" -gt "$PREV_F" ] || cont_event frames_stalled "interval=$k frames=$PREV_F->$F_END"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+      "$k" "$(date +%s)" "$RSS" "$FD" "$THR" "$DROP" "$CLK" \
+      "$CHILDREN" "$PREV_F" "$F_END" "$SESSION_NOW" "$PHASE" >> "$SAMP"
+    PREV_F=$F_END
+    # /events 稀疏采样（每 20 间隔≈10min 一次·破坏性 drain 如实注明）
+    if [ $((k % 20)) -eq 0 ]; then
+      sample_events
+    fi
+  done
+
+  # 计划内收尾: 唯一一次 stop_session（响应入档; 失败如实记事件）
+  if stop_active_session >/dev/null; then
+    echo "$RESP_LAST" > "$EV/cont-stop-response.json"
+    [ "$(status_of "$RESP_LAST")" = "executed" ] || cont_event planned_stop_not_executed "$(status_of "$RESP_LAST")"
+    wait_phase released 30 || cont_event planned_stop_not_released "session not released in 30s"
+  else
+    cont_event planned_stop_dispatch_failed "no dispatchable active session at teardown"
+  fi
+fi
 
 # ── 5. 收尾（marker 严格先于进程终止 —— collector 契约同 v3）──
 touch "$EV/queries.stop"
@@ -519,6 +623,11 @@ sleep 2
 pkill -f "^${VBMF_FF_BIN}$" 2>/dev/null
 cp "$EV/svc.log" "$EV/svc-final.log" 2>/dev/null
 residue_record "$EV/ff-postrun-driver.json"
-sha256sum "$EV/samples.csv" "$EV/latencies.txt" "$EV/start-responses.jsonl" \
-          "$EV/stop-responses.jsonl" "$EV/replays.jsonl" "$EV/events.txt" > "$EV/sha256s.txt" 2>/dev/null
+if [ "$MODE" = "continuous" ]; then
+  sha256sum "$EV/samples.csv" "$EV/latencies.txt" "$EV/events.txt" \
+            "$EV/continuity-events.jsonl" "$EV/cont-start-response.json" > "$EV/sha256s.txt" 2>/dev/null
+else
+  sha256sum "$EV/samples.csv" "$EV/latencies.txt" "$EV/start-responses.jsonl" \
+            "$EV/stop-responses.jsonl" "$EV/replays.jsonl" "$EV/events.txt" > "$EV/sha256s.txt" 2>/dev/null
+fi
 exit 0

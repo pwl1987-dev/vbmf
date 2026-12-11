@@ -4,6 +4,10 @@
 Mirrors the discipline of test_analyze_long_v3.py: every acceptance gate gets
 a red (FAIL) and green (PASS) case; thresholds are exercised exactly as the
 analyzer enforces them. Run: python3 r64-probe/test_analyze_long_ffmpeg_v1.py
+
+W2-BMD-01 v1.1: adds the continuous-lane builder (build_cont_evidence) and
+counterexamples for the ff4 subprocess-resource layer and ff5 continuity
+layer (sustained-media). Churn-lane cases and thresholds are unchanged.
 """
 from __future__ import annotations
 
@@ -21,10 +25,126 @@ BIN_SHA = "e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b"
 MAN_SHA = "a1fc31a4" + "0" * 56  # any stable string; consistency is what matters
 SRC = "fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac"
 TOPO = {"devices": 3, "ff_children_dwell": 2, "active_pipelines": 2, "inputs": 2}
+SESSION_UUID = "5c0f0e4e-1111-2222-3333-444455556666"
 
 
 def resp(status: str) -> str:
     return json.dumps({"command_id": "x", "kind": "k", "status": {"status": status}, "detail": ""})
+
+
+def bounded_oscillation(i: int, base: int) -> int:
+    # Zero-mean alternating jitter: bounded (non-monotonic) at any sampling
+    # cadence, so green fixtures do not produce slope artifacts on short
+    # synthetic windows while real leaks (knobs) still fail on top of it.
+    return base + ((i % 2) * 2 - 1) * 150
+
+
+def write_children_csv(ev: Path, ts_list: list[int], *, children: int = 2,
+                       child_rss_leak: bool = False, zombie: bool = False,
+                       identity_break: bool = False, pid_reuse: bool = False) -> None:
+    """ff-children.csv: identity = (pid, start_time). Green shape: one
+    identity per child spanning every sample, bounded oscillating RSS."""
+    rows = []
+    for c in range(children):
+        pid, start_time = str(300 + c), str(777 + c)
+        for i, ts in enumerate(ts_list):
+            if identity_break and c == 1 and i >= len(ts_list) // 2:
+                if i == len(ts_list) // 2 and pid_reuse:
+                    # same pid reincarnated with a NEW start_time → distinct
+                    # identity; must NOT be merged with the dead one
+                    rows.append({"ts": str(ts), "pid": pid, "start_time": str(99999),
+                                 "state": "R",
+                                 "rss_kb": str(bounded_oscillation(i, 80_000)),
+                                 "fd": "25"})
+                continue
+            rss = bounded_oscillation(i, 80_000)
+            if child_rss_leak:
+                rss = 80_000 + i * 9_000  # +9MB per sample ⇒ ≈1.08GB over 6 samples
+            state = "Z" if (zombie and c == 1 and i >= len(ts_list) - 2) else "R"
+            rows.append({"ts": str(ts), "pid": pid, "start_time": start_time,
+                         "state": state, "rss_kb": str(rss), "fd": "25"})
+    rows.sort(key=lambda r: (int(r["ts"]), r["pid"]))
+    with (ev / "ff-children.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["ts", "pid", "start_time", "state", "rss_kb", "fd"])
+        w.writeheader()
+        w.writerows(rows)
+
+
+def write_postrun(ev: Path, *, protected_ok=True, residue_ok=True, driver_postrun_ok=True) -> None:
+    (ev / "ff-postrun.json").write_text(json.dumps({
+        "stop_marker_seen": True,
+        "runtime_process_absent": residue_ok,
+        "listeners": {"8080": not residue_ok, "50051": False},
+        "ffmpeg_processes_final": [] if residue_ok else [{"pid": "9"}],
+        "protected_pid": 123,
+        "protected_alive_after": protected_ok,
+        "protected_cmdline_before": "gst-launch decklinkvideosink device-number=2",
+        "protected_cmdline_after": ("gst-launch decklinkvideosink device-number=2"
+                                    if protected_ok else "gone"),
+        "protected_unchanged": protected_ok,
+    }) + "\n")
+    (ev / "ff-postrun-driver.json").write_text(json.dumps({
+        "runtime_process_absent": driver_postrun_ok,
+        "ffmpeg_processes_final": [] if driver_postrun_ok else [{"pid": "9"}],
+        "protected_unchanged": driver_postrun_ok and protected_ok,
+    }) + "\n")
+
+
+def write_identity(ev: Path, *, identity_ok=True) -> None:
+    header = [
+        "date=2026-12-11T00:00:00+08:00", "mode=rung", f"source_commit={SRC}",
+        "bin_path=/opt/vbmf/x/bin/media-agent", f"bin_sha256={BIN_SHA}",
+        "manifest_path=/etc/vbmf/device-binding.json", f"manifest_sha256={MAN_SHA}",
+    ]
+    ident = {
+        "source_commit": SRC,
+        # 红样例破坏 header 钉扎: binary_sha256 不再出现在 header.txt
+        "binary_sha256": BIN_SHA if identity_ok else "deadbeef" + "0" * 56,
+        "manifest_sha256": MAN_SHA,
+    }
+    (ev / "header.txt").write_text("\n".join(header) + "\n")
+    (ev / "ff-identity.json").write_text(json.dumps(ident) + "\n")
+
+
+def write_sidecar(ev: Path, ts_list: list[int], *, devices=3, sidecar_ok=True,
+                  sidecar_state=None, children=2, tree_leak=False,
+                  protected_midrun_lost=False, runtime_exit=False) -> None:
+    srows = []
+    states = sidecar_state or (["Capturing"] * len(ts_list))
+    for i, ts in enumerate(ts_list):
+        ok = sidecar_ok and not (runtime_exit and i >= len(ts_list) // 2)
+        srows.append({
+            "ts": str(ts),
+            "rss_kb": str(bounded_oscillation(i, 100_000)),
+            "rssanon_kb": "80000", "vmdata_kb": "90000",
+            "fd": "44", "threads": "12", "socket_fds": "20",
+            "health_status": "200" if ok else "0", "health_latency_ms": "1.0",
+            "state": states[i % len(states)],
+            "devices": str(devices), "active_pipelines": "2",
+            "dropped": "0", "clock_lost": "0",
+            "runtime_status": "200" if ok else "0", "runtime_latency_ms": "1.5",
+            "sessions_total": "1", "sessions_active": "1", "inputs_active": "2",
+            "ff_children": str(children),
+            "ff_tree_rss_kb": str(260_000 + i * 40_000 if tree_leak
+                                  else bounded_oscillation(i, 260_000)),
+            "ff_frames_total": str(300 * (i + 1)),
+            "protected_alive": "False" if (protected_midrun_lost and i >= 3) else "True",
+        })
+    with (ev / "ff-observations.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(srows[0].keys()))
+        w.writeheader()
+        w.writerows(srows)
+
+
+def write_latencies(ev: Path, *, latency_ok=True) -> None:
+    lat_lines = []
+    for i in range(10):
+        if latency_ok:
+            lat_lines.append(f"12:00:{i:02d} health 200 0.002s")
+            lat_lines.append(f"12:00:{i:02d} runtime.rpc 200 0.003s")
+        else:
+            lat_lines.append(f"12:00:{i:02d} health 500 0.002s")
+    (ev / "latencies.txt").write_text("\n".join(lat_lines) + "\n")
 
 
 def build_evidence(root: Path, *, cycles=6, target=7200, children=2, devices=3,
@@ -33,7 +153,9 @@ def build_evidence(root: Path, *, cycles=6, target=7200, children=2, devices=3,
                    residue_ok=True, driver_postrun_ok=True, latency_ok=True,
                    events_ok=True, sidecar_ok=True, identity_ok=True,
                    sidecar_span=None, sidecar_state=None, replay_ok=True,
-                   topo=None) -> Path:
+                   topo=None, child_rss_leak=False, zombie=False,
+                   identity_break=False, pid_reuse=False, tree_leak=False,
+                   protected_midrun_lost=False) -> Path:
     if sidecar_span is None:
         sidecar_span = target
     ev = root / "ev"
@@ -49,7 +171,7 @@ def build_evidence(root: Path, *, cycles=6, target=7200, children=2, devices=3,
             # 隔离的是 ff2_rss_bounded 的 mono 子句, 与 v3 smoke 容忍语义一致。
             rss = rss_base + (c - 1) * 5
         else:
-            rss = rss_base + (c % 2) * 600 - (c % 3) * 200  # bounded oscillation
+            rss = bounded_oscillation(c, rss_base)
         frames_end = 0 if frames_stall else 250 * c
         frames_start = 0 if frames_stall else 250 * (c - 1)
         rows.append({
@@ -82,91 +204,129 @@ def build_evidence(root: Path, *, cycles=6, target=7200, children=2, devices=3,
                for _ in range(n_replays)]
     (ev / "replays.jsonl").write_text("\n".join(replays) + ("\n" if replays else ""))
 
-    lat_lines = []
-    for i in range(10):
-        if latency_ok:
-            lat_lines.append(f"12:00:{i:02d} health 200 0.002s")
-            lat_lines.append(f"12:00:{i:02d} runtime.rpc 200 0.003s")
-        else:
-            lat_lines.append(f"12:00:{i:02d} health 500 0.002s")
-    (ev / "latencies.txt").write_text("\n".join(lat_lines) + "\n")
+    write_latencies(ev, latency_ok=latency_ok)
 
     (ev / "events.txt").write_text(
         "t=12:00:00 total=3 critical=0 kinds={}\n" if events_ok
         else "t=12:00:00 total=3 critical=True kinds={}\n")
 
-    header = [
-        "date=2026-12-11T00:00:00+08:00", f"mode=rung", f"source_commit={SRC}",
-        "bin_path=/opt/vbmf/x/bin/media-agent", f"bin_sha256={BIN_SHA}",
-        "manifest_path=/etc/vbmf/device-binding.json", f"manifest_sha256={MAN_SHA}",
-    ]
-    ident = {
-        "source_commit": SRC,
-        # 红样例破坏 header 钉扎: binary_sha256 不再出现在 header.txt
-        "binary_sha256": BIN_SHA if identity_ok else "deadbeef" + "0" * 56,
-        "manifest_sha256": MAN_SHA,
-    }
-    (ev / "header.txt").write_text("\n".join(header) + "\n")
-    (ev / "ff-identity.json").write_text(json.dumps(ident) + "\n")
+    write_identity(ev, identity_ok=identity_ok)
 
-    srows = []
     n_side = 6
     side_step = max(5, sidecar_span // (n_side - 1))
-    states = sidecar_state or (["Capturing"] * n_side)
-    for i in range(n_side):
-        srows.append({
-            "ts": str(2_000_000 + i * side_step),
-            "rss_kb": "100000", "rssanon_kb": "80000", "vmdata_kb": "90000",
-            "fd": "44", "threads": "12", "socket_fds": "20",
-            "health_status": "200", "health_latency_ms": "1.0",
-            "state": states[i % len(states)],
-            "devices": str(devices), "active_pipelines": "2",
-            "dropped": "0", "clock_lost": "0",
-            "runtime_status": "200", "runtime_latency_ms": "1.5",
-            "sessions_total": "1", "sessions_active": "1", "inputs_active": "2",
-            "ff_children": "2", "ff_frames_total": str(300 * (i + 1)),
-        })
-    with (ev / "ff-observations.csv").open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(srows[0].keys()))
-        w.writeheader()
-        w.writerows(srows)
-
-    (ev / "ff-postrun.json").write_text(json.dumps({
-        "stop_marker_seen": True,
-        "runtime_process_absent": residue_ok,
-        "listeners": {"8080": not residue_ok, "50051": False},
-        "ffmpeg_processes_final": [] if residue_ok else [{"pid": "9"}],
-        "protected_pid": 123,
-        "protected_alive_after": protected_ok,
-        "protected_cmdline_before": "gst-launch decklinkvideosink device-number=2",
-        "protected_cmdline_after": ("gst-launch decklinkvideosink device-number=2"
-                                    if protected_ok else "gone"),
-        "protected_unchanged": protected_ok,
-    }) + "\n")
-    (ev / "ff-postrun-driver.json").write_text(json.dumps({
-        "runtime_process_absent": driver_postrun_ok,
-        "ffmpeg_processes_final": [] if driver_postrun_ok else [{"pid": "9"}],
-        "protected_unchanged": driver_postrun_ok and protected_ok,
-    }) + "\n")
+    ts_list = [2_000_000 + i * side_step for i in range(n_side)]
+    write_sidecar(ev, ts_list, devices=devices, sidecar_ok=sidecar_ok,
+                  sidecar_state=sidecar_state, children=children,
+                  tree_leak=tree_leak, protected_midrun_lost=protected_midrun_lost)
+    write_children_csv(ev, ts_list, children=children,
+                       child_rss_leak=child_rss_leak, zombie=zombie,
+                       identity_break=identity_break, pid_reuse=pid_reuse)
+    write_postrun(ev, protected_ok=protected_ok, residue_ok=residue_ok,
+                  driver_postrun_ok=driver_postrun_ok)
 
     topo_path = root / "topology.json"
     topo_path.write_text(json.dumps(topo if topo is not None else TOPO))
     return ev
 
 
+def build_cont_evidence(root: Path, *, target=7200, dwell=28, children=2,
+                        devices=3, agent_leak=False, frames_stall=False,
+                        sampling_gap=False, runtime_exit=False,
+                        session_uuid_change=False, phase_break=False,
+                        cont_events=None, sidecar_span=None,
+                        child_rss_leak=False, zombie=False, identity_break=False,
+                        pid_reuse=False, tree_leak=False,
+                        protected_midrun_lost=False, protected_ok=True,
+                        residue_ok=True, driver_postrun_ok=True, latency_ok=True,
+                        events_ok=True, sidecar_ok=True, identity_ok=True,
+                        sidecar_state=None) -> Path:
+    """Continuous-lane evidence: ONE session held for the whole rung."""
+    if sidecar_span is None:
+        sidecar_span = target
+    ev = root / "ev"
+    ev.mkdir(parents=True)
+
+    n = max(2, -(-target // dwell))  # ceil
+    rows = []
+    for k in range(1, n + 1):
+        if runtime_exit and k > n // 3:
+            break  # runtime died mid-rung: driver stops writing media rows
+        uuid_now = SESSION_UUID
+        if session_uuid_change and k > n // 2:
+            uuid_now = "aaaaBBBB-cccc-dddd-eeee-ffff00001111"
+        phase_now = "other" if (phase_break and k == n) else "running"
+        frames_start = 0 if frames_stall else 300 * (k - 1)
+        frames_end = 0 if frames_stall else 300 * k
+        rss = (100_000 + k * 5) if agent_leak else bounded_oscillation(k, 100_000)
+        rows.append({
+            "interval": str(k),
+            "ts": str(1_000_000 + k * dwell + (200 if (sampling_gap and k == n // 2) else 0)),
+            "rss_kb": str(rss),
+            "fd": "42",
+            "threads": "12",
+            "dropped": "0",
+            "clock_lost": "0",
+            "ff_children_dwell": str(children),
+            "frames_v_start": str(frames_start),
+            "frames_v_end": str(frames_end),
+            "session_uuid": uuid_now,
+            "phase": phase_now,
+        })
+    with (ev / "samples.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+    write_latencies(ev, latency_ok=latency_ok)
+    (ev / "events.txt").write_text(
+        "t=12:00:00 total=3 critical=0 kinds={}\n" if events_ok
+        else "t=12:00:00 total=3 critical=True kinds={}\n")
+    write_identity(ev, identity_ok=identity_ok)
+
+    (ev / "continuity-events.jsonl").write_text("".join(
+        json.dumps({"ts": 1_000_000, "event": e, "detail": "synthetic"}) + "\n"
+        for e in (cont_events or [])))
+
+    # ≥24 samples so the analyzer's rolling-mean(10) smoothing is fully
+    # warmed before the terminal half (green fixtures must not fail on
+    # short-window smoothing artifacts; red knobs still dominate).
+    n_side = 24
+    side_step = max(5, sidecar_span // (n_side - 1))
+    ts_list = [2_000_000 + i * side_step for i in range(n_side)]
+    if runtime_exit:
+        ts_list = ts_list[: n_side // 2]  # sidecar series also ends early
+    write_sidecar(ev, ts_list, devices=devices, sidecar_ok=sidecar_ok,
+                  sidecar_state=sidecar_state, children=children,
+                  tree_leak=tree_leak, protected_midrun_lost=protected_midrun_lost,
+                  runtime_exit=runtime_exit)
+    write_children_csv(ev, ts_list, children=children,
+                       child_rss_leak=child_rss_leak, zombie=zombie,
+                       identity_break=identity_break, pid_reuse=pid_reuse)
+    write_postrun(ev, protected_ok=protected_ok, residue_ok=residue_ok,
+                  driver_postrun_ok=driver_postrun_ok)
+
+    topo_path = root / "topology.json"
+    topo_path.write_text(json.dumps(TOPO))
+    return ev
+
+
 def run_analyzer(ev: Path, topo: Path, *, target=7200, cycles=6, replay=5,
-                 smoke=False, min_span=None) -> tuple[int, dict, str]:
-    if min_span is None:
-        min_span = target
-    out = ev / "ff-summary.json"
+                 smoke=False, min_span=None, lane_mode=None,
+                 dwell=None) -> tuple[int, dict, str]:
     cmd = [sys.executable, str(ANALYZER), str(ev),
-           "--target-seconds", str(target), "--expected-cycles", str(cycles),
-           "--replay-every", str(replay),
            "--expected-topology-json", str(topo), "--write-json"]
+    if lane_mode == "continuous":
+        cmd += ["--lane-mode", "continuous", "--target-seconds", str(target)]
+        if dwell is not None:
+            cmd += ["--dwell-seconds", str(dwell)]
+    else:
+        cmd += ["--target-seconds", str(target), "--expected-cycles", str(cycles),
+                "--replay-every", str(replay)]
     if min_span is not None:
         cmd += ["--min-span-seconds", str(min_span)]
     if smoke:
         cmd.append("--smoke")
+    out = ev / "ff-summary.json"
     p = subprocess.run(cmd, capture_output=True, text=True)
     summary = {}
     if out.exists():
@@ -202,6 +362,8 @@ def main() -> int:
             failures.append(name)
             print(f"FAIL {name}: unexpected {type(e).__name__}: {e}")
 
+    # ── churn lane (v1, unchanged criteria + new ff4 layer) ──
+
     def t_all_green_qualification():
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -210,6 +372,8 @@ def main() -> int:
                                             target=7200, cycles=6, min_span=7200)
             expect_pass("all-green")(rc, summary, out)
             assert gate(summary, "ff3_wallclock_duration")["status"] == "PASS"
+            assert gate(summary, "ff4_tree_rss_terminal_plateau")["status"] == "PASS"
+            assert gate(summary, "ff4_child_series_present")["status"] == "PASS"
 
     def t_rss_leak_fails():
         with tempfile.TemporaryDirectory() as td:
@@ -409,6 +573,213 @@ def main() -> int:
             assert rc == 2
             assert gate(summary, "ff3_wallclock_duration")["status"] == "FAIL"
 
+    def t_churn_child_zombie_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_evidence(root, zombie=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json")
+            assert rc == 2
+            assert gate(summary, "ff4_no_zombie_accumulation")["status"] == "FAIL"
+
+    def t_churn_child_pid_reuse_not_merged():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # same pid, new start_time mid-series → distinct identities; churn
+            # verdict stays PASS (short-lived identities are counted, not merged)
+            ev = build_evidence(root, identity_break=True, pid_reuse=True)
+            rc, summary, out = run_analyzer(ev, root / "topology.json")
+            expect_pass("churn pid-reuse")(rc, summary, out)
+            g = gate(summary, "ff4_child_rss_bounded")["note"]
+            assert "short_lived_identities=2" in g, f"identity not split: {g}\n{out}"
+
+    def t_churn_tree_leak_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_evidence(root, tree_leak=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json")
+            assert rc == 2
+            assert gate(summary, "ff4_tree_rss_terminal_plateau")["status"] == "FAIL"
+
+    # ── continuous lane (v1.1: sustained media, ff5) ──
+
+    def t_cont_all_green_qualification():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=7200, lane_mode="continuous")
+            expect_pass("cont all-green")(rc, summary, out)
+            assert summary["lane_mode"] == "continuous"
+            for g in ("ff5_single_session_identity", "ff5_phase_continuous_running",
+                      "ff5_frames_advance_per_interval", "ff5_interval_continuity",
+                      "ff5_no_unplanned_restart", "ff4_child_identity_continuity",
+                      "ff4_children_count_constant", "ff4_protected_alive_continuous"):
+                assert gate(summary, g)["status"] == "PASS", f"{g}\n{out}"
+
+    def t_cont_child_rss_growth_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, child_rss_leak=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff4_child_rss_bounded")["status"] == "FAIL"
+
+    def t_cont_media_process_rebuild_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # FFmpeg child respawned mid-rung (old identity ends, new appears)
+            ev = build_cont_evidence(root, target=7200, identity_break=True,
+                                     cont_events=["children_count_changed"])
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff4_child_identity_continuity")["status"] == "FAIL"
+            assert gate(summary, "ff5_no_unplanned_restart")["status"] == "FAIL"
+
+    def t_cont_fake_alive_frames_stall_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # health faces 200 but frame counters frozen (fake-alive / PTS stall
+            # proxy: the lane's frame counter is the media-advancement signal)
+            ev = build_cont_evidence(root, target=7200, frames_stall=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff5_frames_advance_per_interval")["status"] == "FAIL"
+
+    def t_cont_sampling_gap_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, sampling_gap=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff5_interval_continuity")["status"] == "FAIL"
+
+    def t_cont_runtime_exit_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, runtime_exit=True,
+                                     cont_events=["runtime_absent"])
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff5_no_unplanned_restart")["status"] == "FAIL"
+            assert gate(summary, "ff3_sidecar_coverage")["status"] == "FAIL"
+
+    def t_cont_pid_reuse_identity_split_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # same pid reincarnated with new start_time must be detected as a
+            # NEW identity (never merged into the dead one's series)
+            ev = build_cont_evidence(root, target=7200, identity_break=True,
+                                     pid_reuse=True)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=7200, lane_mode="continuous")
+            assert rc == 2
+            g = gate(summary, "ff4_child_identity_continuity")
+            assert g["status"] == "FAIL", f"\n{out}"
+            assert "identities=3" in g["note"], f"identity not split: {g['note']}\n{out}"
+
+    def t_cont_zombie_not_reaped_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, zombie=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff4_no_zombie_accumulation")["status"] == "FAIL"
+
+    def t_cont_tree_leak_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, tree_leak=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff4_tree_rss_terminal_plateau")["status"] == "FAIL"
+
+    def t_cont_agent_leak_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, agent_leak=True)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff2_rss_bounded")["status"] == "FAIL"
+
+    def t_cont_insufficient_duration_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # media rows span ≈ 3000s but the rung claims 7200s
+            ev = build_cont_evidence(root, target=7200, sidecar_span=7200)
+            import csv as _csv
+            rows = list(_csv.DictReader((ev / "samples.csv").open()))
+            rows = rows[: len(rows) // 2]
+            with (ev / "samples.csv").open("w", newline="") as f:
+                w = _csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff3_wallclock_duration")["status"] == "FAIL"
+
+    def t_cont_protected_midrun_lost_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, protected_midrun_lost=True,
+                                     cont_events=["protected_output_lost"])
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff4_protected_alive_continuous")["status"] == "FAIL"
+
+    def t_cont_session_uuid_change_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 故障恢复后状态不一致: agent 换了 session 继续播 ⇒ 身份不连续
+            ev = build_cont_evidence(root, target=7200, session_uuid_change=True,
+                                     cont_events=["session_identity_changed"])
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff5_single_session_identity")["status"] == "FAIL"
+            assert gate(summary, "ff5_no_unplanned_restart")["status"] == "FAIL"
+
+    def t_cont_phase_break_fails():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, phase_break=True,
+                                     cont_events=["phase_not_running"])
+            rc, summary, _ = run_analyzer(ev, root / "topology.json",
+                                          target=7200, lane_mode="continuous")
+            assert rc == 2
+            assert gate(summary, "ff5_phase_continuous_running")["status"] == "FAIL"
+
+    def t_cont_smoke_profile_rules():
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=120)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=120, lane_mode="continuous",
+                                            smoke=True)
+            assert rc == 0, f"cont-smoke all-green must SMOKE_PASS rc={rc}\n{out}"
+            assert summary["ff_verdict"] == "SMOKE_PASS_NOT_QUALIFICATION"
+            # --smoke with a non-fixed target must error
+            rc, _s, out = run_analyzer(ev, root / "topology.json",
+                                       target=300, lane_mode="continuous", smoke=True)
+            assert rc == 2, "cont --smoke with non-fixed target must be refused"
+            # qualification params rejected in continuous mode
+            rc, _s, out = run_analyzer(ev, root / "topology.json", target=7200,
+                                       cycles=6, lane_mode="continuous")
+            assert rc == 2, "continuous mode must reject --expected-cycles"
+            # short continuous qualification refused
+            rc, _s, out = run_analyzer(ev, root / "topology.json",
+                                       target=300, lane_mode="continuous")
+            assert rc == 2, "continuous qualification rungs start at 7200s"
+
     case("all_green_qualification", t_all_green_qualification)
     case("rss_leak_fails", t_rss_leak_fails)
     case("frames_stall_fails", t_frames_stall_fails)
@@ -431,6 +802,24 @@ def main() -> int:
     case("smoke_params_enforced", t_smoke_params_enforced)
     case("missing_topology_key_errors", t_missing_topology_key_errors)
     case("wallclock_short_fails", t_wallclock_short_fails)
+    case("churn_child_zombie_fails", t_churn_child_zombie_fails)
+    case("churn_child_pid_reuse_not_merged", t_churn_child_pid_reuse_not_merged)
+    case("churn_tree_leak_fails", t_churn_tree_leak_fails)
+    case("cont_all_green_qualification", t_cont_all_green_qualification)
+    case("cont_child_rss_growth_fails", t_cont_child_rss_growth_fails)
+    case("cont_media_process_rebuild_fails", t_cont_media_process_rebuild_fails)
+    case("cont_fake_alive_frames_stall_fails", t_cont_fake_alive_frames_stall_fails)
+    case("cont_sampling_gap_fails", t_cont_sampling_gap_fails)
+    case("cont_runtime_exit_fails", t_cont_runtime_exit_fails)
+    case("cont_pid_reuse_identity_split_fails", t_cont_pid_reuse_identity_split_fails)
+    case("cont_zombie_not_reaped_fails", t_cont_zombie_not_reaped_fails)
+    case("cont_tree_leak_fails", t_cont_tree_leak_fails)
+    case("cont_agent_leak_fails", t_cont_agent_leak_fails)
+    case("cont_insufficient_duration_fails", t_cont_insufficient_duration_fails)
+    case("cont_protected_midrun_lost_fails", t_cont_protected_midrun_lost_fails)
+    case("cont_session_uuid_change_fails", t_cont_session_uuid_change_fails)
+    case("cont_phase_break_fails", t_cont_phase_break_fails)
+    case("cont_smoke_profile_rules", t_cont_smoke_profile_rules)
 
     print(f"\n{len(failures)} failure(s)" if failures else "\nALL PASS")
     return 1 if failures else 0

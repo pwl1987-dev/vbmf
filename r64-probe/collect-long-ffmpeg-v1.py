@@ -11,7 +11,16 @@ lane-required differences:
   the diagnostic HTTP /api/v1/runtime surface is 503 in production mode;
 - health stays on HTTP http://127.0.0.1:8080/health (pipelines[] carries
   per-handle FFmpeg frame counters; ff_frames_total sums them);
-- ff_children counts direct ffmpeg children of the runtime pid.
+- ff_children counts direct ffmpeg children of the runtime pid;
+- W2-BMD-01 v1.1 additions (thresholds live in the analyzer, not here):
+  * ff-children.csv — per-sample per-child series keyed by the identity
+    (pid, start_time): state (Z = zombie), rss_kb, fd count (empty when the
+    fd dir is not readable by this user — never a sentinel value);
+  * ff_tree_rss_kb — runtime pid RSS plus the RSS of all live ffmpeg
+    children (whole media process tree in one column);
+  * protected_alive — mid-run liveness of the protected device-2 output
+    (postrun before/after continuity was already recorded; this adds the
+    during-soak dimension).
 
 Does not command Runtime. Acceptance predicates live in
 analyze-long-ffmpeg-v1.py.
@@ -76,30 +85,6 @@ def cmdline(pid: int) -> str | None:
         return None
 
 
-def ffmpeg_children(pid: int) -> int:
-    """Direct ffmpeg children of the runtime pid (comm scan of /proc)."""
-    n = 0
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or entry.name == str(pid):
-            continue
-        try:
-            comm = (entry / "comm").read_text().strip()
-            stat = (entry / "stat").read_text()
-        except OSError:
-            continue
-        if comm != "ffmpeg":
-            continue
-        # ppid = field 4; comm may contain spaces/parens → split after last ')'
-        try:
-            after = stat.rsplit(")", 1)[1].split()
-            ppid = int(after[1])
-        except (IndexError, ValueError):
-            continue
-        if ppid == pid:
-            n += 1
-    return n
-
-
 def all_ffmpeg_processes() -> list[dict[str, str]]:
     out = []
     for entry in Path("/proc").iterdir():
@@ -111,6 +96,54 @@ def all_ffmpeg_processes() -> list[dict[str, str]]:
             continue
         if comm == "ffmpeg":
             out.append({"pid": entry.name, "cmdline": cmdline(int(entry.name)) or ""})
+    return out
+
+
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+
+
+def proc_stat_core(pid: int) -> tuple[str, int, int, int] | None:
+    """(state, ppid, starttime, rss_kb) from /proc/<pid>/stat; None if gone.
+
+    stat is world-readable, so child identity/RSS works even when the fd dir
+    is not. rss is field 24 (pages) × page size; starttime is field 22 —
+    together with the pid it forms the child identity that survives PID reuse.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        after = stat.rsplit(")", 1)[1].split()
+        state = after[0]
+        ppid = int(after[1])
+        starttime = int(after[19])
+        rss_pages = int(after[21])
+    except (OSError, IndexError, ValueError):
+        return None
+    return state, ppid, starttime, rss_pages * PAGE_SIZE // 1024
+
+
+def ffmpeg_children_detail(parent_pid: int) -> list[dict[str, object]]:
+    """Direct ffmpeg children with identity + resource facts (no sentinels)."""
+    out: list[dict[str, object]] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or entry.name == str(parent_pid):
+            continue
+        core = proc_stat_core(int(entry.name))
+        if core is None:
+            continue
+        state, ppid, starttime, rss_kb = core
+        try:
+            if (entry / "comm").read_text().strip() != "ffmpeg":
+                continue
+        except OSError:
+            continue
+        if ppid != parent_pid:
+            continue
+        try:
+            fd = len(list(Path(f"/proc/{entry.name}/fd").iterdir()))
+        except OSError:
+            fd = None  # not readable by this user: recorded as empty, never -1
+        out.append({"pid": entry.name, "start_time": starttime, "state": state,
+                    "rss_kb": rss_kb, "fd": fd})
     return out
 
 
@@ -210,13 +243,17 @@ def main() -> int:
         "health_status", "health_latency_ms", "state", "devices", "active_pipelines",
         "dropped", "clock_lost", "runtime_status", "runtime_latency_ms",
         "sessions_total", "sessions_active", "inputs_active",
-        "ff_children", "ff_frames_total",
+        "ff_children", "ff_tree_rss_kb", "ff_frames_total", "protected_alive",
     ]
     out = ev / "ff-observations.csv"
+    kids_out = ev / "ff-children.csv"
+    kids_fields = ["ts", "pid", "start_time", "state", "rss_kb", "fd"]
     stopped = False
-    with out.open("w", newline="") as f:
+    with out.open("w", newline="") as f, kids_out.open("w", newline="") as kf:
         w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
+        kw = csv.DictWriter(kf, fieldnames=kids_fields)
+        kw.writeheader()
         while Path(f"/proc/{pid}").exists():
             # The driver touches the stop marker strictly before killing the
             # runtime process: once it appears, no further active-state samples
@@ -259,8 +296,10 @@ def main() -> int:
             if stop_marker is not None and stop_marker.exists():
                 stopped = True
                 break
+            kids = ffmpeg_children_detail(pid)
+            sample_ts = int(time.time())
             w.writerow({
-                "ts": int(time.time()),
+                "ts": sample_ts,
                 "rss_kb": st["VmRSS"],
                 "rssanon_kb": st["RssAnon"],
                 "vmdata_kb": st["VmData"],
@@ -279,10 +318,18 @@ def main() -> int:
                 "sessions_total": len(sessions),
                 "sessions_active": len(active),
                 "inputs_active": inputs_active,
-                "ff_children": ffmpeg_children(pid),
+                "ff_children": len(kids),
+                "ff_tree_rss_kb": st["VmRSS"] + sum(int(k["rss_kb"]) for k in kids),
                 "ff_frames_total": frames_total,
+                "protected_alive": Path(f"/proc/{args.protected_pid}").exists(),
             })
+            for k in kids:
+                kw.writerow({"ts": sample_ts, "pid": k["pid"],
+                             "start_time": k["start_time"], "state": k["state"],
+                             "rss_kb": k["rss_kb"],
+                             "fd": "" if k["fd"] is None else k["fd"]})
             f.flush()
+            kf.flush()
             time.sleep(args.interval)
 
     # Active sampling ended via stop marker: postrun residue is still recorded

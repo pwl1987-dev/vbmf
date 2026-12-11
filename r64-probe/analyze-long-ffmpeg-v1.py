@@ -26,6 +26,47 @@ this lane, the gate intent is preserved by a lane-real signal):
   v3 GStreamer anatomy gates (E4_INGEST_ANATOMY pad probes)
       → ff3_frames_advance_per_cycle (FFmpeg frame counters from /health
         pipelines[] advancing inside every dwell window).
+
+W2-BMD-01 v1.1 additions (thresholds fixed here BEFORE any qualification
+run; same fail-closed discipline):
+  ff4 — real FFmpeg subprocess resource evidence (ff-children.csv +
+        ff_tree_rss_kb from the collector):
+    ff4_child_series_present      per-sample child series exists in window
+    ff4_tree_rss_terminal_plateau terminal-half OLS of tree RSS ≤ same
+                                  frozen limit as the agent (default
+                                  1.0 MB/h — no relaxation, verbatim v3)
+    ff4_child_rss_bounded         per child identity (pid,start_time) with
+                                  ≥6 window samples: last 1/3 ≤ first
+                                  1/3 + 50MB and non-monotonic (verbatim
+                                  v2 shape); identities with fewer
+                                  samples are counted, not silently merged
+    ff4_no_zombie_accumulation    no identity observed in state Z for ≥2
+                                  consecutive samples (reaped within one
+                                  cadence)
+  continuous lane (--lane-mode continuous; ONE session, no restarts):
+    ff4_children_count_constant   sidecar ff_children == topology pin for
+                                  every active sample
+    ff4_child_identity_continuity every child identity spans the whole
+                                  active window (±90s) — an FFmpeg child
+                                  respawning mid-rung is an unplanned
+                                  media restart
+    ff4_protected_alive_continuous protected device-2 output alive at
+                                  every sample (mid-run loss, not only
+                                  before/after)
+    ff5_single_session_identity   one session_uuid across all driver rows
+    ff5_phase_continuous_running  phase == running in every row
+    ff5_frames_advance_per_interval frame counters strictly advance in
+                                  every dwell interval (0 < Δ)
+    ff5_interval_continuity       max gap between consecutive driver
+                                  samples ≤ 3× DWELL (sampling holes are
+                                  fail-closed, never interpolated)
+    ff5_no_unplanned_restart      continuity-events.jsonl empty: any
+                                  recorded anomaly (identity change, phase
+                                  exit, stall, runtime death, protected
+                                  loss, health face unreadable) fails the
+                                  rung under frozen rules; the driver
+                                  never resets the stats window, so the
+                                  verdict always spans the full target
 """
 from __future__ import annotations
 
@@ -288,6 +329,18 @@ def identity_gate(ev: Path) -> dict[str, Any]:
                 f"source={j.get('source_commit')} binary={str(j.get('binary_sha256'))[:12]}…")
 
 
+def active_window(rows: list[dict[str, str]]) -> tuple[list[dict[str, str]], int | None]:
+    """Active-window slice of sidecar rows: first fully-served sample (both
+    faces 200) to the end. Startup rows before it are diagnostics only; the
+    driver touches the stop marker strictly before killing the runtime, so
+    teardown rows must not appear at all (v3 collector contract)."""
+    start = next((i for i, r in enumerate(rows)
+                  if _int_or_none(r, "health_status") == 200 and _int_or_none(r, "runtime_status") == 200), None)
+    if start is None:
+        return [], None
+    return rows[start:], start
+
+
 def sidecar_gates(ev: Path, target_seconds: int, expected_devices: int) -> list[dict[str, Any]]:
     obs = ev / "ff-observations.csv"
     if not obs.exists():
@@ -296,12 +349,7 @@ def sidecar_gates(ev: Path, target_seconds: int, expected_devices: int) -> list[
     gs = [gate("ff3_sidecar_present", len(rows) >= 2, f"samples={len(rows)}")]
     if len(rows) < 2:
         return gs
-    # Active window: first fully-served sample (both faces 200); startup rows
-    # before it are diagnostics only. Teardown rows must not appear at all:
-    # the driver touches the stop marker strictly before killing the runtime
-    # (v3 collector contract).
-    start = next((i for i, r in enumerate(rows)
-                  if _int_or_none(r, "health_status") == 200 and _int_or_none(r, "runtime_status") == 200), None)
+    window, start = active_window(rows)
     if start is None:
         gs.append(gate("ff3_sidecar_coverage", False, "no dual-face-200 sample"))
         gs.append(gate("ff3_sidecar_dual_face_http_200", False, "no dual-face-200 sample"))
@@ -310,7 +358,6 @@ def sidecar_gates(ev: Path, target_seconds: int, expected_devices: int) -> list[
         gs.append(gate("ff3_socket_bounded", False, "no dual-face-200 sample"))
         gs.append(gate("ff3_sidecar_timestamps_monotonic", False, "no dual-face-200 sample"))
         return gs
-    window = rows[start:]
     diag = f"warmup_samples={start} active_samples={len(window)}"
 
     http_ok = all(_int_or_none(r, "health_status") == 200 and _int_or_none(r, "runtime_status") == 200
@@ -383,7 +430,256 @@ def teardown_gates(ev: Path, expected_cycles: int) -> list[dict[str, Any]]:
     return gs
 
 
-def smoke_args_error(smoke: bool, target_seconds: int, expected_cycles: int, replay_every: int) -> str | None:
+def layer_ff3_resource_trends(ev: Path, rows: list[dict[str, str]],
+                              plateau_limit: float) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Terminal RSS plateau + fd highwater over the driver samples (both
+    modes; formulas verbatim v3)."""
+    gs: list[dict[str, Any]] = []
+    metrics: dict[str, Any] = {}
+    ts = [int(r["ts"]) for r in rows]
+    rss = [int(r["rss_kb"]) / 1024 for r in rows]
+    if len(rows) >= 2:
+        h = len(rows) // 2
+        slope = ols_slope_per_hour(ts[h:], rss[h:])
+        jumps = [rss[i] - rss[i - 1] for i in range(1, len(rss)) if rss[i] - rss[i - 1] >= 4.0]
+        metrics["rss_terminal_half_slope_mbph"] = slope
+        metrics["rss_positive_steps_ge4mb"] = len(jumps)
+        metrics["rss_plateau_limit_mbph"] = plateau_limit
+        gs.append(gate("ff3_rss_terminal_plateau", slope <= plateau_limit,
+                       f"terminal_half_slope={slope:.3f}MB/h limit={plateau_limit:g} "
+                       f"steps>=4MB={len(jumps)}"))
+    else:
+        gs.append(gate("ff3_rss_terminal_plateau", False, "insufficient rows"))
+        metrics["rss_plateau_limit_mbph"] = plateau_limit
+
+    fds = [int(r["fd"]) for r in rows]
+    n = max(3, len(fds) // 10)
+    base = median(fds[:n])
+    gs.append(gate("ff3_fd_highwater", max(fds) <= base + 8,
+                   f"initial10pct_median={base:.1f} max={max(fds)}"))
+    return gs, metrics
+
+
+IDENTITY_SPAN_TOLERANCE_S = 90
+CHILD_RSS_MIN_SAMPLES = 6
+CHILD_RSS_DELTA_MB = 50.0
+MAX_CONSECUTIVE_ZOMBIE_SAMPLES = 1
+# FFmpeg child RSS carries decode-buffer jitter (KB–MB swings between 30s
+# samples); raw OLS turns that into MB/h-scale false slopes. The frozen
+# 1.0 MB/h limit therefore applies to a trailing rolling mean of this many
+# samples (~5 min at the 30s collector cadence), fixed BEFORE any
+# qualification run: linear leaks survive the smoothing, jitter cancels.
+TREE_SLOPE_SMOOTH_SAMPLES = 10
+
+
+def layer_ff4(ev: Path, window: list[dict[str, str]], expected_children: int,
+              lane_mode: str, plateau_limit: float) -> list[dict[str, Any]]:
+    """Real FFmpeg subprocess resource evidence (v1.1).
+
+    Child identity is (pid, start_time) from /proc/<pid>/stat — PID reuse
+    cannot merge two processes into one series. Thresholds were fixed here
+    before any qualification run: tree plateau = the SAME frozen 1.0 MB/h
+    limit as the agent; per-identity RSS = the verbatim v2 shape (+50MB,
+    non-monotonic) for identities with >= 6 window samples."""
+    gs: list[dict[str, Any]] = []
+
+    # Tree RSS terminal plateau (active window only, valid samples only).
+    pairs: list[tuple[int, float]] = []
+    for r in window:
+        t = _int_or_none(r, "ts")
+        v = _int_or_none(r, "ff_tree_rss_kb")
+        if t is not None and v is not None and v > 0:
+            pairs.append((t, v / 1024.0))
+    if len(pairs) >= 2:
+        ts_l = [p[0] for p in pairs]
+        vals = [p[1] for p in pairs]
+        if len(vals) >= TREE_SLOPE_SMOOTH_SAMPLES:
+            smooth = [mean(vals[max(0, i - TREE_SLOPE_SMOOTH_SAMPLES + 1): i + 1])
+                      for i in range(len(vals))]
+            smooth_note = f"rolling_mean({TREE_SLOPE_SMOOTH_SAMPLES})"
+        else:
+            smooth = vals
+            smooth_note = "raw(<10 samples)"
+        h = len(smooth) // 2
+        slope = ols_slope_per_hour(ts_l[h:], smooth[h:])
+        gs.append(gate("ff4_tree_rss_terminal_plateau", slope <= plateau_limit,
+                       f"terminal_half_slope={slope:.3f}MB/h limit={plateau_limit:g} "
+                       f"samples={len(pairs)} smoothing={smooth_note}"))
+    else:
+        gs.append(gate("ff4_tree_rss_terminal_plateau", False,
+                       f"valid_tree_samples={len(pairs)} (collector without ff_tree_rss_kb?)"))
+
+    kids_p = ev / "ff-children.csv"
+    if not kids_p.exists():
+        gs.append(gate("ff4_child_series_present", None, "ff-children.csv missing"))
+        gs.append(gate("ff4_child_rss_bounded", None, "ff-children.csv missing"))
+        gs.append(gate("ff4_no_zombie_accumulation", None, "ff-children.csv missing"))
+        if lane_mode == "continuous":
+            gs.append(gate("ff4_children_count_constant", None, "ff-children.csv missing"))
+            gs.append(gate("ff4_child_identity_continuity", None, "ff-children.csv missing"))
+            gs.append(gate("ff4_protected_alive_continuous", None, "no active sidecar window"))
+        return gs
+
+    if window:
+        w_start, w_end = int(window[0]["ts"]), int(window[-1]["ts"])
+    else:
+        w_start, w_end = -(10 ** 12), 10 ** 12
+    kids = []
+    for r in load_csv(kids_p):
+        t = _int_or_none(r, "ts")
+        if t is None or not (w_start <= t <= w_end):
+            continue
+        kids.append(r)
+    gs.append(gate("ff4_child_series_present", len(kids) >= 1,
+                   f"child_samples={len(kids)} window=[{w_start},{w_end}]"))
+
+    per_id: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for r in kids:
+        key = (r.get("pid") or "", r.get("start_time") or "")
+        if key[0] == "" or key[1] == "":
+            # identity incomplete → accounting would be untrustworthy
+            gs.append(gate("ff4_child_rss_bounded", False, "child row missing pid/start_time identity"))
+            gs.append(gate("ff4_no_zombie_accumulation", False, "child row missing pid/start_time identity"))
+            return gs if lane_mode != "continuous" else gs
+        per_id.setdefault(key, []).append(r)
+
+    # Per-identity RSS bound (v2 shape) for long-lived identities.
+    long_ids = 0
+    bad_ids: list[str] = []
+    for key, series in sorted(per_id.items()):
+        series = sorted(series, key=lambda r: int(r["ts"]))
+        vals = [v for v in (_int_or_none(r, "rss_kb") for r in series) if v is not None and v > 0]
+        invalid = sum(1 for v in (_int_or_none(r, "rss_kb") for r in series) if v is None or v <= 0)
+        if len(vals) < CHILD_RSS_MIN_SAMPLES:
+            continue
+        long_ids += 1
+        n3 = max(1, len(vals) // 3)
+        mono = all(vals[i + 1] > vals[i] for i in range(len(vals) - 1))
+        first3 = mean(vals[:n3]) / 1024
+        last3 = mean(vals[-n3:]) / 1024
+        if invalid > 0 or last3 > first3 + CHILD_RSS_DELTA_MB or mono:
+            bad_ids.append(f"{key[0]}@{key[1]} first={first3:.1f}MB last={last3:.1f}MB "
+                           f"mono={mono} invalid={invalid}")
+    gs.append(gate("ff4_child_rss_bounded", not bad_ids,
+                   f"long_lived_identities={long_ids} short_lived_identities={len(per_id) - long_ids} "
+                   + ("; ".join(bad_ids[:4]) if bad_ids else "bounded")))
+
+    # Zombie reaping: an unreaped child stays in state Z forever.
+    worst_z = 0
+    for key, series in per_id.items():
+        series = sorted(series, key=lambda r: int(r["ts"]))
+        run = 0
+        for r in series:
+            run = run + 1 if r.get("state") == "Z" else 0
+            worst_z = max(worst_z, run)
+    gs.append(gate("ff4_no_zombie_accumulation", worst_z <= MAX_CONSECUTIVE_ZOMBIE_SAMPLES,
+                   f"max_consecutive_zombie_samples={worst_z} limit={MAX_CONSECUTIVE_ZOMBIE_SAMPLES}"))
+
+    if lane_mode != "continuous":
+        return gs
+
+    # Children count == topology pin for every active sample.
+    counts = [_int_or_none(r, "ff_children") for r in window]
+    counts_ok = all(c == expected_children for c in counts)
+    gs.append(gate("ff4_children_count_constant", counts_ok,
+                   f"expected={expected_children} seen={sorted({c for c in counts if c is not None})}"))
+
+    # Every child identity spans the whole window → no mid-rung media restart.
+    id_first: dict[tuple[str, str], int] = {}
+    id_last: dict[tuple[str, str], int] = {}
+    for key, series in per_id.items():
+        tss = [int(r["ts"]) for r in series]
+        id_first[key], id_last[key] = min(tss), max(tss)
+    if not per_id:
+        gs.append(gate("ff4_child_identity_continuity", False, "no child identities in window"))
+    else:
+        broken = [f"{k[0]}@{k[1]} [{v}..{id_last[k]}]"
+                  for k, v in id_first.items()
+                  if v > w_start + IDENTITY_SPAN_TOLERANCE_S or id_last[k] < w_end - IDENTITY_SPAN_TOLERANCE_S]
+        gs.append(gate("ff4_child_identity_continuity", not broken,
+                       f"identities={len(per_id)} window=[{w_start},{w_end}] "
+                       + ("; ".join(broken[:4]) if broken else "all identities span the full window")))
+
+    # Protected device-2 output alive at EVERY active sample (mid-run).
+    alive = [r.get("protected_alive") for r in window]
+    alive_ok = all(a == "True" for a in alive)
+    gs.append(gate("ff4_protected_alive_continuous", alive_ok,
+                   f"alive_true={sum(1 for a in alive if a == 'True')}/{len(alive)}"))
+    return gs
+
+
+def layer_ff5(ev: Path, rows: list[dict[str, str]], dwell: int,
+              min_span: int) -> list[dict[str, Any]]:
+    """Sustained-media continuity gates (continuous lane only).
+
+    Frozen rules: ONE session for the whole rung, frames advance in every
+    interval, sampling has no holes, and any recorded continuity event
+    (session identity change, phase exit, frame stall, runtime death,
+    protected loss, health face unreadable, children count change) fails the
+    rung. The driver never resets its stats window, so these verdicts always
+    span the full target wall-clock."""
+    gs: list[dict[str, Any]] = []
+
+    ts = [int(r["ts"]) for r in rows]
+    span = ts[-1] - ts[0] if len(rows) >= 2 else 0
+    gs.append(gate("ff3_wallclock_duration", span >= min_span,
+                   f"sample_span={span}s min_span={min_span}s"))
+
+    uuids = sorted({(r.get("session_uuid") or "") for r in rows})
+    gs.append(gate("ff5_single_session_identity",
+                   len(rows) >= 1 and len(uuids) == 1 and uuids[0] != "",
+                   f"distinct_session_uuids={len(uuids)}"))
+
+    bad_phase = sum(1 for r in rows if r.get("phase") != "running")
+    gs.append(gate("ff5_phase_continuous_running", len(rows) >= 1 and bad_phase == 0,
+                   f"non_running_rows={bad_phase} rows={len(rows)}"))
+
+    frames_ok = True
+    f0 = f1 = -1
+    for r in rows:
+        fs = _int_or_none(r, "frames_v_start")
+        fe = _int_or_none(r, "frames_v_end")
+        if fs is None or fe is None or fe <= fs or fe <= 0:
+            frames_ok = False
+            f0, f1 = fs if fs is not None else -1, fe if fe is not None else -1
+            break
+        f0, f1 = fs, fe
+    gs.append(gate("ff5_frames_advance_per_interval", frames_ok, f"last_interval={f0}->{f1}"))
+
+    gaps = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
+    max_gap = max(gaps) if gaps else 0
+    gs.append(gate("ff5_interval_continuity", len(rows) >= 2 and max_gap <= 3 * dwell,
+                   f"max_gap={max_gap}s limit={3 * dwell}s (3× DWELL={dwell}s)"))
+
+    ev_p = ev / "continuity-events.jsonl"
+    events: list[str] = []
+    if ev_p.exists():
+        for line in ev_p.read_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                j = json.loads(line)
+                events.append(str(j.get("event") or line[:80]))
+            except json.JSONDecodeError:
+                events.append(line[:80])
+    gs.append(gate("ff5_no_unplanned_restart", not events,
+                   f"events={len(events)} kinds={sorted(set(events))}"))
+    return gs
+
+
+def smoke_args_error(smoke: bool, target_seconds: int, expected_cycles: int | None,
+                     replay_every: int, lane_mode: str) -> str | None:
+    if lane_mode == "continuous":
+        if expected_cycles is not None or replay_every != 5:
+            return "continuous mode takes no --expected-cycles/--replay-every (one session, no cycles)"
+        if smoke and target_seconds != SMOKE_PARAMS[0]:
+            return "continuous --smoke accepts only the fixed harness-smoke profile: --target-seconds 120"
+        if not smoke and target_seconds < 7200:
+            return "continuous qualification rungs start at 7200s; shorter runs are cont-smoke only"
+        return None
+    if expected_cycles is None:
+        return "churn mode requires --expected-cycles"
     params = (target_seconds, expected_cycles, replay_every)
     if smoke and params != SMOKE_PARAMS:
         return "--smoke accepts only the fixed harness-smoke profile: --target-seconds 120 --expected-cycles 6 --replay-every 5"
@@ -399,26 +695,40 @@ def smoke_verdict(strict_pass: bool) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("evidence_dir")
+    ap.add_argument("--lane-mode", choices=("churn", "continuous"), default="churn",
+                    help="churn = per-cycle session lifecycle ladder (v1); "
+                         "continuous = ONE session held for the whole rung (v1.1)")
     ap.add_argument("--target-seconds", type=int, required=True)
-    ap.add_argument("--expected-cycles", type=int, required=True)
+    ap.add_argument("--expected-cycles", type=int, default=None,
+                    help="churn mode only (required there; forbidden in continuous mode)")
     ap.add_argument("--replay-every", type=int, default=5)
+    ap.add_argument("--dwell-seconds", type=int, default=28,
+                    help="continuous mode only: driver dwell; ff5_interval_continuity "
+                         "fails on gaps > 3× dwell")
     ap.add_argument("--expected-topology-json", required=True,
                     help="REQUIRED topology pin (probe-topology.json); no defaults. "
                          "Uses devices + ff_children_dwell.")
     ap.add_argument("--min-span-seconds", type=int, default=None,
-                    help="override wall-clock floor (defaults to --target-seconds)")
+                    help="override wall-clock floor (defaults to --target-seconds for "
+                         "churn, target-60s for continuous)")
     ap.add_argument("--smoke", action="store_true",
-                    help="harness-smoke-only mode: fixed 120s/6-cycle toolchain chain check, "
+                    help="harness-smoke-only mode: churn fixed 120s/6-cycle or continuous "
+                         "fixed 120s single-session toolchain chain check, "
                          "never a qualification rung")
     ap.add_argument("--write-json", action="store_true")
     ap.add_argument("--rss-plateau-limit-mb-h", type=float, default=1.0,
                     help="terminal-half RSS slope limit (MB/h). Default 1.0 keeps the frozen gate; "
                          "raise ONLY with a recorded justification for a measured external leak rate.")
     args = ap.parse_args()
-    err = smoke_args_error(args.smoke, args.target_seconds, args.expected_cycles, args.replay_every)
+    err = smoke_args_error(args.smoke, args.target_seconds, args.expected_cycles,
+                           args.replay_every, args.lane_mode)
     if err:
         ap.error(err)
-    min_span = args.min_span_seconds if args.min_span_seconds is not None else args.target_seconds
+    if args.lane_mode == "continuous":
+        default_span = max(0, args.target_seconds - 60)
+    else:
+        default_span = args.target_seconds
+    min_span = args.min_span_seconds if args.min_span_seconds is not None else default_span
 
     try:
         topo = json.loads(Path(args.expected_topology_json).read_text())
@@ -429,36 +739,27 @@ def main() -> int:
 
     ev = Path(args.evidence_dir)
     rows = load_csv(ev / "samples.csv")
-    gs = layer_ff2(ev, rows, args.expected_cycles)
-    gs.extend(lifecycle_gates(ev, rows, args.expected_cycles, args.replay_every,
-                              expected_children, min_span))
-
-    ts = [int(r["ts"]) for r in rows]
-    rss = [int(r["rss_kb"]) / 1024 for r in rows]
-    metrics: dict[str, Any] = {}
-    if len(rows) >= 2:
-        h = len(rows) // 2
-        slope = ols_slope_per_hour(ts[h:], rss[h:])
-        jumps = [rss[i] - rss[i - 1] for i in range(1, len(rss)) if rss[i] - rss[i - 1] >= 4.0]
-        metrics["rss_terminal_half_slope_mbph"] = slope
-        metrics["rss_positive_steps_ge4mb"] = len(jumps)
-        metrics["rss_plateau_limit_mbph"] = args.rss_plateau_limit_mb_h
-        gs.append(gate("ff3_rss_terminal_plateau", slope <= args.rss_plateau_limit_mb_h,
-                       f"terminal_half_slope={slope:.3f}MB/h limit={args.rss_plateau_limit_mb_h:g} "
-                       f"steps>=4MB={len(jumps)}"))
-    else:
-        gs.append(gate("ff3_rss_terminal_plateau", False, "insufficient rows"))
-
-    fds = [int(r["fd"]) for r in rows]
-    n = max(3, len(fds) // 10)
-    base = median(fds[:n])
-    gs.append(gate("ff3_fd_highwater", max(fds) <= base + 8,
-                   f"initial10pct_median={base:.1f} max={max(fds)}"))
+    gs = layer_ff2(ev, rows, 0)
+    if args.lane_mode != "continuous":
+        gs.extend(lifecycle_gates(ev, rows, args.expected_cycles, args.replay_every,
+                                  expected_children, min_span))
+    g_res, metrics = layer_ff3_resource_trends(ev, rows, args.rss_plateau_limit_mb_h)
+    gs.extend(g_res)
 
     gs.extend(latency_gates(ev))
     gs.append(identity_gate(ev))
     gs.extend(sidecar_gates(ev, args.target_seconds, expected_devices))
-    gs.extend(teardown_gates(ev, args.expected_cycles))
+    gs.extend(teardown_gates(ev, args.expected_cycles or 0))
+
+    # ff4 subprocess-resource layer on the shared active sidecar window.
+    window: list[dict[str, str]] = []
+    obs = ev / "ff-observations.csv"
+    if obs.exists():
+        window, _ = active_window(load_csv(obs))
+    gs.extend(layer_ff4(ev, window, expected_children, args.lane_mode,
+                        args.rss_plateau_limit_mb_h))
+    if args.lane_mode == "continuous":
+        gs.extend(layer_ff5(ev, rows, args.dwell_seconds, min_span))
 
     failed = [g for g in gs if g["status"] == "FAIL"]
     missing = [g for g in gs if g["status"] == "NOT_MEASURED"]
@@ -471,6 +772,7 @@ def main() -> int:
     result = {
         "evidence_dir": str(ev),
         "lane": "ffmpeg-production-v1",
+        "lane_mode": args.lane_mode,
         "harness_smoke_only": args.smoke,
         "ff_verdict": qualification,
         "smoke_tolerated_failures": tolerated if args.smoke else [],

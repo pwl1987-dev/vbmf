@@ -14,9 +14,16 @@
    不启动 2h/8h/24h。
 3. D2 已裁决：是否替换控制面/Web；默认只替换 media-agent。
 4. D5 已解决：提供一次性 operator API key/session，或授权创建临时 test identity。
-5. 生产备份完成且校验可读；回滚制品 `0.1.0-885b766` 复核通过。
-6. 受保护 output 基线重建方案与现场输出路由确认；不触碰实际播出信号。
+5. 生产备份完成且校验可读（§1.2 第 7 步全绿，失败即不开窗）；回滚制品
+   `0.1.0-885b766` 复核通过。
+6. 受保护 output 基线重建方案与现场输出路由确认（§3：现场必须实际看到 device-2
+   输出画面）；不触碰实际播出信号。
 7. 无其他 Writer；`/opt/vbmf-dev/repo`、PR #116、冻结 Contract 不改。
+8. **GitHub BMD runner 不与硬件认证争用**：窗口内 rung 执行前确认 self-hosted
+   runner `vbmf-bmd-media` 已停/离线（`systemctl` 单元或 runner 进程不活跃），
+   长稳期间不接受 CI 任务挤占 CPU/内存/磁盘。
+9. **窗口双段结构已获认可**：窗口 A（短程实机+回滚，§1–§6）完成并提交证据后，
+   才进入窗口 B（正式长稳认证，§7）；未完成短程验收不进长稳窗口。
 
 ## 1. 影响面与备份
 
@@ -62,6 +69,13 @@ ss -ltnp > "$BK/ports-before.txt" 2>&1 || true
 pgrep -af 'media-agent|ffmpeg|gst-launch' > "$BK/procs-before.txt" || true
 lsof /dev/blackmagic/* > "$BK/device-fds-before.txt" 2>&1 || true
 sha256sum "$BK"/* > "$BK/SHA256SUMS" 2>/dev/null || true
+
+# 7) 备份可读校验（失败 ⇒ 阻止进入 §2，不开窗）
+sha256sum -c "$BK/SHA256SUMS" || { echo "BACKUP_VERIFY_FAILED — 不停生产"; exit 1; }
+[ -s "$BK/vbmf-db.sql" ] || { echo "DB_DUMP_EMPTY — 不停生产"; exit 1; }
+docker exec ops-db-1 psql -U vbmf -d vbmf -Atc "select count(*) from commands limit 1;" >/dev/null \
+  || { echo "DB_NOT_READABLE — 不停生产"; exit 1; }
+gzip -t "$BK/hls-before.tgz" || { echo "HLS_BACKUP_CORRUPT — 不停生产"; exit 1; }
 ```
 
 > 凭据文件仅 root 可读；不得粘贴到聊天/日志/evidence。备份目录保留到窗口结束后
@@ -70,6 +84,10 @@ sha256sum "$BK"/* > "$BK/SHA256SUMS" 2>/dev/null || true
 ## 2. 停止顺序（生产 → 空闲）
 
 ```bash
+# 0) GitHub BMD runner 先停/离线（避免 CI 与硬件验收争用 CPU/内存/磁盘）
+systemctl stop github-runner-vbmf-bmd-media 2>/dev/null || true
+# （单元名以 systemctl list-units 'github-runner*' 'runner*' 实测为准；恢复见 §8）
+
 # 1) 确认控制面无活跃命令/会话（只读）
 docker exec ops-db-1 psql -U vbmf -d vbmf -Atc \
   "select state,count(*) from commands where terminal_at is null group by state;"
@@ -116,7 +134,9 @@ for i in $(seq 1 30); do kill -0 "$PID" || { echo "PROTECTED_DIED"; break; }; sl
 ```
 
 窗口验收记录必须包含：新 PID、启动时间、argv、owner、`device-number` 与物理
-`MINI-MON-4K`（04:00.0）对应、输出信号/连续性、验收期间中断/抢占情况。
+`MINI-MON-4K`（04:00.0）对应、**真实视频信号与输出路由确认**（现场播控人员确认
+监视器/下游路由确实收到 device-2 输出画面——测试图 ball 可见；不可见即不开窗）、
+输出连续性、验收期间中断/抢占情况。
 
 ## 4. 部署候选 media-agent（provenance 六环）
 
@@ -140,6 +160,10 @@ import json
 m=json.load(open('/opt/vbmf/current/install-manifest.json'))
 print({k:m[k] for k in ('version_tag','git_commit_sha','archive_sha256','media_agent_sha256','features','ci_run_id')})
 PY
+# 4.4 隔离 staging 字节核对（切 current 之前，必须逐字节等于冻结候选）
+sha256sum /opt/vbmf/0.1.0-fc7abfa/bin/media-agent
+# 期望 e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+# （与 /home/lytv/vbmf-candidates/fc7abfa/bin/media-agent 逐字节一致；不一致 ⇒ 不切 current，回滚报告）
 sha256sum /opt/vbmf/current/bin/media-agent
 ```
 
@@ -155,8 +179,16 @@ sha256sum /opt/vbmf/current/bin/media-agent
 
 ```bash
 sudo systemctl start vbmf-media-agent
-# readiness = /health state ∈ {Ready, Capturing}，不是 HTTP 200
-for i in $(seq 1 80); do curl -s http://127.0.0.1:8080/health && break; sleep 0.5; done
+# readiness = 实际 Runtime 状态（state ∈ {Ready,Capturing} 且 devices==3），不是 HTTP 200
+for i in $(seq 1 120); do
+  curl -s http://127.0.0.1:8080/health | python3 -c '
+import json,sys
+try: h=json.load(sys.stdin)
+except Exception: raise SystemExit(1)
+ok = h.get("state") in ("Ready","Capturing") and h.get("devices")==3
+raise SystemExit(0 if ok else 1)' && { echo READY; break; }
+  sleep 0.5
+done
 ```
 
 ### 5.1 必测矩阵（按适用 backend）
@@ -168,7 +200,7 @@ for i in $(seq 1 80); do curl -s http://127.0.0.1:8080/health && break; sleep 0.
 | 视频/音频/多声道/格式 | 实际 codec/声道/分辨率/帧率与规格一致 | 必测（有信号时） |
 | Session create/start/stop/restart | 命令 executed；phase 合法；资源释放 | 必测 |
 | FFmpeg 子进程 RPC 关闭后出帧 | 真实 RPC Start → 连接关闭 → 帧继续 | 必测 |
-| HLS | 分片递增、playlist 可读、无旧切片污染 | 必测 |
+| HLS | 分片递增、playlist 可读、无旧切片污染 | 必测（验收输出隔离：窗口内候选服务以 systemd override 将 `VBMF_OUTPUT_HLS_DIR` 指向隔离目录（如 `/var/lib/vbmf/hls-windowA`），旧切片已备份（§1.2-5）不被覆盖；窗口结束按 §8 恢复） |
 | RTMP / SRT | 有可用端点时真实推/拉；无端点登记 NOT_RUN | 按端点 |
 | 切换/Routing | 支持范围内 observed==target；失败有 detail | 必测（有信号时） |
 | SignalVerified / NoSignal / Health / Alarm | 状态与真实信号一致；不假 Capturing | 必测 |
@@ -184,10 +216,33 @@ for i in $(seq 1 80); do curl -s http://127.0.0.1:8080/health && break; sleep 0.
 
 ```bash
 # 通过控制面 stop_session；确认 executed
-# 确认 teardown marker、无 ffmpeg/gst 子进程、无 8080/50051 listener、无设备 fd
-pgrep -af 'ffmpeg|gst-launch' || echo no_children
+# 资源确认按身份（systemd MainPID + cgroup），不按名字误杀合法 protected output
+MAINPID=$(systemctl show -p MainPID --value vbmf-media-agent)
+[ "$MAINPID" = 0 ] || [ -z "$MAINPID" ] || { echo "AGENT_STILL_RUNNING"; }
+# 候选 agent 的 cgroup 内不得残留 ffmpeg/gst 子进程（按 cgroup 归属，不全局 pkill）
+SYSTEMD_CGROUP=$(systemctl show -p ControlGroup --value vbmf-media-agent)
+pgrep -af 'ffmpeg|gst-launch' | while read -r pid rest; do
+  grep -q "$SYSTEMD_CGROUP" "/proc/$pid/cgroup" 2>/dev/null && echo "RESIDUE_IN_CGROUP: $pid $rest"
+done
+# protected output（device-2）必须仍在且 cmdline 未变——它不属于本窗口清理对象
+PO_PID=$(cat /run/vbmf-protected-output.pid)
+ps -o pid,args -p "$PO_PID" || echo "PROTECTED_OUTPUT_LOST"
 ss -ltn | grep -E ':(8080|50051)\b' || echo ports_free
 ls -l /proc/*/fd 2>/dev/null | grep blackmagic || echo no_device_fds
+```
+
+### 5.3 就绪判定（readiness = 实际 Runtime 状态，不是 HTTP 200）
+
+```bash
+for i in $(seq 1 120); do
+  curl -s http://127.0.0.1:8080/health | python3 -c '
+import json,sys
+try: h=json.load(sys.stdin)
+except Exception: raise SystemExit(1)
+ok = h.get("state") in ("Ready","Capturing") and h.get("devices")==3
+raise SystemExit(0 if ok else 1)' && break
+  sleep 0.5
+done
 ```
 
 ## 6. 回滚演练（长稳前）
@@ -203,10 +258,15 @@ sha256sum /opt/vbmf/current/bin/media-agent   # 564a6d95…
 sudo systemctl start vbmf-media-agent
 curl -s http://127.0.0.1:8080/health
 # 验证控制面重连、Web Console 一致、无旧会话/新会话串扰
-# 6.4 再切回候选并验证（双向）
+# 6.4 再切回候选并验证（双向）：明确执行 停止 → 确认释放 → 切换 → 启动
+sudo systemctl stop vbmf-media-agent
+for i in $(seq 1 40); do systemctl is-active --quiet vbmf-media-agent || break; sleep 0.25; done
+ss -ltn | grep -E ':(8080|50051)\b' && { echo "PORTS_STILL_HELD — 不切 current"; exit 1; }
 bash /home/lytv/vbmf-candidate-fc7abfa/ops/standalone/switch-current.sh 0.1.0-fc7abfa
+readlink -f /opt/vbmf/current
+sha256sum /opt/vbmf/current/bin/media-agent   # e2f88617…
 sudo systemctl start vbmf-media-agent
-curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/health   # readiness 判定同 §5：state+devices，不是 HTTP 200
 ```
 
 回滚判据：旧 binary 启动 + `/health Ready devices=3` + 控制面/DB 一致 + 端口/设备
@@ -214,7 +274,10 @@ curl -s http://127.0.0.1:8080/health
 
 ## 7. 长稳认证（仅在 D1 裁决后）
 
-### 7.1 若 D1 = GStreamer v3 lane
+> **2026-12-11 owner 已确认 D1=A**：执行 §7.2（FFmpeg 生产 lane）。§7.1 GStreamer
+> 分支仅留档，不执行。
+
+### 7.1 若 D1 = GStreamer v3 lane（已否决，留档）
 
 ```bash
 cd /home/lytv/vbmf-candidate-fc7abfa
@@ -233,13 +296,15 @@ bash r64-probe/run-long-v3.sh 2h
   `e2f88617` FFmpeg release；结果只能表述为 GStreamer acceptance lane stability。
 - 任何 Runtime 代码/二进制/环境变化 → 从 2h 重走，不拼接不同候选的长稳结果。
 
-### 7.2 若 D1 = FFmpeg 生产 lane（工具已建成：PR-STAB-01-FF v1）
+### 7.2 若 D1 = FFmpeg 生产 lane（工具已建成并终审补强：PR-STAB-01-FF v1.1）
 
 > 工具已于 2026-12-11 建成并完成 fail-closed/线协议验证（证据：
 > `evidence/bmd-10.30.15.10/2026-12-11-ffmpeg-lane-tool/`；契约与判据映射：
-> `r64-probe/FFMPEG-LANE-V1.md`）。判据阈值逐字=v3；lane 差异=每 cycle 完整会话
-> 生命周期（生产组合无 switch plane，wire 实测）+ 双面活性门 + REQUIRED 拓扑 pin。
-> 本节执行序取代"工具审定"前置——owner 仍需批准 D1=A 后才执行。
+> `r64-probe/FFMPEG-LANE-V1.md`）。同日终审准入检查补强 v1.1：①连续媒体档
+> （cont-24h，同一 session 持续整个 rung，计划外重启记事件即 FAIL、统计窗不重置）
+> ——churn 与持续运行结论分开表述；②真实 FFmpeg 子进程资源判据（ff4：逐身份
+> RSS/僵尸回收/进程树斜率/身份连续性/protected 中途存活）。阈值均在资格测试前
+> 固定于 FFMPEG-LANE-V1.md §7。判据阈值逐字=v3 的部分不变。
 
 ```bash
 cd /home/lytv/vbmf-candidates/ff-lane-v1   # 与仓库 r64-probe/ 同文件集（已部署）
@@ -250,20 +315,32 @@ export FF_BINDING_MANIFEST=/etc/vbmf/device-binding.json
 export VBMF_MACHINE_ID=709ceacda35847a6b61350397eef8a39      # device-binding pin（注意≠v5 的 10.30.15.10 形态）
 export PROTECTED_PID=$(cat /run/vbmf-protected-output.pid)    # §3 重建后的真实 device-2 进程；无默认值
 
-bash run-long-ffmpeg-v1.sh probe     # 单生命周期 + 拓扑钉扎（无信号 ⇒ 如实失败，登记 NOT_RUN）
+# SDI 信号预检 = probe 本身：无真实信号/无帧 ⇒ probe 如实失败 ⇒ 该项登记 NOT_RUN，
+# 不进长稳（不以 SelfTest 冒充真实硬件证据）。
+bash run-long-ffmpeg-v1.sh probe     # 单生命周期 + 拓扑钉扎（兼 SDI 输入信号预检）
 export EXPECTED_TOPOLOGY=$HOME/a2-8-02i-evidence/<probe目录>/probe-topology.json
-bash run-long-ffmpeg-v1.sh smoke     # 工具链链路验证（非资格档）
+bash run-long-ffmpeg-v1.sh smoke     # churn 工具链链路验证（非资格档）
+bash run-long-ffmpeg-v1.sh cont-smoke # 连续档工具链链路验证（非资格档，120s 单会话）
 bash run-long-ffmpeg-v1.sh 2h && \
 bash run-long-ffmpeg-v1.sh 8h && \
-bash run-long-ffmpeg-v1.sh 24h       # 资格阶梯；同 binary/manifest/protected PID/环境
+bash run-long-ffmpeg-v1.sh 24h && \
+bash run-long-ffmpeg-v1.sh cont-24h  # 资格：churn 阶梯 256/1019/3055 cycle + 连续档单会话 86400s
+# 同 binary/manifest/protected PID/环境；rung 间允许计划内暂停，不得拼接不同候选
 ```
 
-- 判据：`ff-summary.json` `FF_VERDICT PASS`（smoke 只能 `SMOKE_PASS_NOT_QUALIFICATION`）。
-  真实 wall-clock 7200/28800/86400s 下限；循环 256/1019/3055 不变；不缩短、不改阈值、
-  不忽略失败、不继承历史。
+- 判据：`ff-summary.json` `FF_VERDICT PASS`（smoke/cont-smoke 只能
+  `SMOKE_PASS_NOT_QUALIFICATION`）。churn rung 全部 ff2/ff3/ff4 门；cont-24h 另有
+  全部 ff5 连续门（`lane_mode=continuous`，单会话身份/相位/帧推进/采样连续/
+  计划外重启=0/子进程身份跨全窗/protected 全程存活）。真实 wall-clock
+  7200/28800/86400s 下限；循环 256/1019/3055 不变；不缩短、不改阈值、
+  不忽略失败、不继承历史。**结论分开表述**：churn PASS = 会话翻新稳定性；
+  cont-24h PASS = 持续播出稳定性；两者齐备才可表述 PR-STAB-01-FF v1.1
+  STABILITY VERIFIED。
 - 候选目录（rung 前）：`mkdir -p ~/vbmf-candidates/ff-lane-v1 && cp` 仓库
   `r64-probe/{run-long-ffmpeg-v1.sh,r64-stability-ffmpeg-v1.sh,collect-long-ffmpeg-v1.py,analyze-long-ffmpeg-v1.py}`
-  （sha256 见 evidence/…ffmpeg-lane-tool/SHA256SUMS.txt，逐字节一致）。
+  （**v1.1 = 终审准入检查之后的 exact-HEAD 版本**，sha256 以该 HEAD 的
+  `sha256sum` 输出为准逐字节核对；2026-12-11 早前的 SHA256SUMS.txt 为 v1，
+  不得沿用）。
 - lane 名义：**PR-STAB-01-FF v1（FFmpeg 生产 lane）**；与 §7.1 GStreamer v3 结果互不替代。
 - 任何 Runtime 代码/二进制/环境变化 → 从 probe+smoke 重走，不拼接候选。
 
@@ -296,7 +373,8 @@ bash run-long-ffmpeg-v1.sh 24h       # 资格阶梯；同 binary/manifest/protec
 | 项 | 值 |
 |---|---|
 | Writer | 本 Agent（唯一 Writer） |
-| 授权 | owner 明确窗口 + D1/D2/D5 裁决 |
-| 现场配合 | owner/播出值班确认输出路由与可停范围 |
-| 预估时长 | 备份+部署+短程+回滚 ≈ 4–6h；若含 GStreamer v3 2h/8h/24h ≈ +34h（含分析/恢复）；总约 40h |
+| 授权 | owner 明确窗口时间 + 现场播出安全确认（D1=A/D2/D5 已于 2026-12-11 确认） |
+| 现场配合 | owner/播出值班确认输出路由与可停范围；§3 重建后实际看到 device-2 画面 |
+| **窗口 A** | 备份+停生产+protected 重建+部署+短程实机矩阵+故障恢复+回滚演练+恢复生产 ≈ **4–6h**（连续占用） |
+| **窗口 B** | FF lane 长稳认证 ≈ **+60h**：churn 阶梯 2h+8h+24h=34h（真实 wall-clock）+ cont-24h 24h + probe/smoke/cont-smoke ≈ 0.5h + rung 间分析/恢复/间歇 ≈ 1–2h。若 owner 另要求 cont-2h/cont-8h 资格档再加 +10h。不把 34h 冒充全部验收时间 |
 | 证据 | 窗口目录 `evidence/bmd-10.30.15.10/<date>-w2-bmd-01-<tag>/`，逐文件 sha256，绑定 exact commit/binary/DV/kernel |
