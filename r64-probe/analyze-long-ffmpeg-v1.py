@@ -598,40 +598,65 @@ def layer_ff4(ev: Path, window: list[dict[str, str]], expected_children: int,
     if lane_mode != "continuous":
         return gs
 
-    # Children count == topology pin for every soak sample. Bring-up trim
-    # (measured 2026-12-12): the first sample(s) may precede child spawn
-    # (count 0→pin once at session bring-up, constant thereafter — child
-    # identity continuity proves the soak is unchanged). Evaluation starts at
-    # the first sample where children == pin; ANY later deviation, including
-    # vanishing, still fails.
-    counts = [_int_or_none(r, "ff_children") for r in window]
-    start_idx = next((i for i, c in enumerate(counts) if c == expected_children), None)
-    if start_idx is None:
-        gs.append(gate("ff4_children_count_constant", False,
-                       f"expected={expected_children} never reached "
-                       f"(seen={sorted({c for c in counts if c is not None})})"))
+    # Soak window: rows where the session is actually active
+    # (sessions_active == 1). The observation span covers boot (pre-dispatch:
+    # Ready, 0 frames, 0 children) and the planned-stop teardown tail
+    # (children reaped) — lifecycle facts, not soak evidence (measured
+    # 2026-12-12 cont-smoke). Unplanned session exit mid-rung is caught by
+    # ff5/events regardless of this trim.
+    def _sa(r: dict[str, str]) -> int | None:
+        return _int_or_none(r, "sessions_active")
+    if window and all(_sa(r) is None for r in window):
+        soak = window  # column absent → strict full window (fail-closed)
     else:
-        tail = counts[start_idx:]
-        counts_ok = all(c == expected_children for c in tail)
-        gs.append(gate("ff4_children_count_constant", counts_ok,
-                       f"expected={expected_children} bringup_trimmed_samples={start_idx} "
-                       f"seen_tail={sorted({c for c in tail if c is not None})}"))
+        soak = [r for r in window if _sa(r) == 1]
 
-    # Every child identity spans the whole window → no mid-rung media restart.
-    id_first: dict[tuple[str, str], int] = {}
-    id_last: dict[tuple[str, str], int] = {}
-    for key, series in per_id.items():
-        tss = [int(r["ts"]) for r in series]
-        id_first[key], id_last[key] = min(tss), max(tss)
-    if not per_id:
-        gs.append(gate("ff4_child_identity_continuity", False, "no child identities in window"))
+    if not soak:
+        gs.append(gate("ff4_children_count_constant", False,
+                       "no soak rows (no sample with sessions_active==1)"))
+        gs.append(gate("ff4_child_identity_continuity", False,
+                       "no soak rows (no sample with sessions_active==1)"))
     else:
-        broken = [f"{k[0]}@{k[1]} [{v}..{id_last[k]}]"
-                  for k, v in id_first.items()
-                  if v > w_start + IDENTITY_SPAN_TOLERANCE_S or id_last[k] < w_end - IDENTITY_SPAN_TOLERANCE_S]
-        gs.append(gate("ff4_child_identity_continuity", not broken,
-                       f"identities={len(per_id)} window=[{w_start},{w_end}] "
-                       + ("; ".join(broken[:4]) if broken else "all identities span the full window")))
+        s_start, s_end = int(soak[0]["ts"]), int(soak[-1]["ts"])
+        # Children count == topology pin for every soak sample. Bring-up trim
+        # (measured 2026-12-12): the first soak sample(s) may precede child
+        # spawn; evaluation starts at the first sample where children == pin;
+        # ANY later deviation, including vanishing, still fails.
+        counts = [_int_or_none(r, "ff_children") for r in soak]
+        start_idx = next((i for i, c in enumerate(counts) if c == expected_children), None)
+        if start_idx is None:
+            gs.append(gate("ff4_children_count_constant", False,
+                           f"expected={expected_children} never reached "
+                           f"(seen={sorted({c for c in counts if c is not None})})"))
+        else:
+            tail = counts[start_idx:]
+            counts_ok = all(c == expected_children for c in tail)
+            gs.append(gate("ff4_children_count_constant", counts_ok,
+                           f"expected={expected_children} soak_rows={len(soak)} "
+                           f"bringup_trimmed_samples={start_idx} "
+                           f"seen_tail={sorted({c for c in tail if c is not None})}"))
+
+        # Every child identity spans the whole soak window → no mid-rung
+        # media restart.
+        s_kids = [r for r in kids
+                  if s_start <= int(r["ts"]) <= s_end]
+        id_first: dict[tuple[str, str], int] = {}
+        id_last: dict[tuple[str, str], int] = {}
+        for r in s_kids:
+            key = (r.get("pid") or "", r.get("start_time") or "")
+            t = int(r["ts"])
+            if key not in id_first:
+                id_first[key] = t
+            id_last[key] = max(id_last.get(key, t), t)
+        if not id_first:
+            gs.append(gate("ff4_child_identity_continuity", False, "no child identities in soak window"))
+        else:
+            broken = [f"{k[0]}@{k[1]} [{v}..{id_last[k]}]"
+                      for k, v in id_first.items()
+                      if v > s_start + IDENTITY_SPAN_TOLERANCE_S or id_last[k] < s_end - IDENTITY_SPAN_TOLERANCE_S]
+            gs.append(gate("ff4_child_identity_continuity", not broken,
+                           f"identities={len(id_first)} soak_window=[{s_start},{s_end}] "
+                           + ("; ".join(broken[:4]) if broken else "all identities span the soak window")))
 
     # Protected device-2 output alive at EVERY active sample (mid-run).
     alive = [r.get("protected_alive") for r in window]

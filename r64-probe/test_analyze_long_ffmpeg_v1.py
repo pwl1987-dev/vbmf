@@ -109,12 +109,13 @@ def write_identity(ev: Path, *, identity_ok=True) -> None:
 def write_sidecar(ev: Path, ts_list: list[int], *, devices=3, sidecar_ok=True,
                   sidecar_state=None, children=2, tree_leak=False,
                   protected_midrun_lost=False, runtime_exit=False,
-                  children_series=None) -> None:
+                  children_series=None, sessions_active_series=None) -> None:
     srows = []
     states = sidecar_state or (["Capturing"] * len(ts_list))
     for i, ts in enumerate(ts_list):
         ok = sidecar_ok and not (runtime_exit and i >= len(ts_list) // 2)
         kids = children_series[i] if children_series is not None else children
+        sact = sessions_active_series[i] if sessions_active_series is not None else 1
         srows.append({
             "ts": str(ts),
             "rss_kb": str(bounded_oscillation(i, 100_000)),
@@ -125,7 +126,7 @@ def write_sidecar(ev: Path, ts_list: list[int], *, devices=3, sidecar_ok=True,
             "devices": str(devices), "active_pipelines": "2",
             "dropped": "0", "clock_lost": "0",
             "runtime_status": "200" if ok else "0", "runtime_latency_ms": "1.5",
-            "sessions_total": "1", "sessions_active": "1", "inputs_active": "2",
+            "sessions_total": "1", "sessions_active": str(sact), "inputs_active": "2",
             "ff_children": str(kids),
             "ff_tree_rss_kb": str(260_000 + i * 40_000 if tree_leak
                                   else bounded_oscillation(i, 260_000)),
@@ -242,7 +243,7 @@ def build_cont_evidence(root: Path, *, target=7200, dwell=28, children=2,
                         residue_ok=True, driver_postrun_ok=True, latency_ok=True,
                         events_ok=True, sidecar_ok=True, identity_ok=True,
                         sidecar_state=None, children_rampup=False,
-                        children_drop_at=None) -> Path:
+                        children_drop_at=None, teardown_tail=False) -> Path:
     """Continuous-lane evidence: ONE session held for the whole rung."""
     if sidecar_span is None:
         sidecar_span = target
@@ -299,18 +300,30 @@ def build_cont_evidence(root: Path, *, target=7200, dwell=28, children=2,
     if runtime_exit:
         ts_list = ts_list[: n_side // 2]  # sidecar series also ends early
     kids_series = None
-    if children_rampup or children_drop_at is not None:
-        # children-count knobs live on the OBSERVATION window (ff_children
-        # column), which is what ff4_children_count_constant reads.
-        kids_series = [children] * len(ts_list)
-        if children_rampup and kids_series:
-            kids_series[0] = 0  # sample before ffmpeg children spawn (bring-up)
-        if children_drop_at is not None:
-            kids_series[children_drop_at] = 0  # mid-soak vanishing: must FAIL
+    sess_series = None
+    if children_rampup or children_drop_at is not None or teardown_tail:
+        # children/sessions knobs live on the OBSERVATION window
+        # (ff_children / sessions_active columns) — what the ff4 soak gates
+        # read. teardown_tail models measured reality: boot rows and the
+        # post-stop row have sessions_active=0, 0 children, Ready state.
+        if teardown_tail:
+            sess_series = [1] * len(ts_list)
+            kids_series = [children] * len(ts_list)
+            if len(sess_series) >= 3:
+                for i in (0, 1, len(sess_series) - 1):
+                    sess_series[i] = 0
+                    kids_series[i] = 0
+        else:
+            kids_series = [children] * len(ts_list)
+            if children_rampup and kids_series:
+                kids_series[0] = 0  # sample before ffmpeg children spawn (bring-up)
+            if children_drop_at is not None:
+                kids_series[children_drop_at] = 0  # mid-soak vanishing: must FAIL
     write_sidecar(ev, ts_list, devices=devices, sidecar_ok=sidecar_ok,
                   sidecar_state=sidecar_state, children=children,
                   tree_leak=tree_leak, protected_midrun_lost=protected_midrun_lost,
-                  runtime_exit=runtime_exit, children_series=kids_series)
+                  runtime_exit=runtime_exit, children_series=kids_series,
+                  sessions_active_series=sess_series)
     write_children_csv(ev, ts_list, children=children,
                        child_rss_leak=child_rss_leak, zombie=zombie,
                        identity_break=identity_break, pid_reuse=pid_reuse)
@@ -844,6 +857,20 @@ def main() -> int:
             assert gate(summary, "ff4_children_count_constant")["status"] == "FAIL"
             assert summary["ff_verdict"] == "FAIL"
 
+    def t_cont_teardown_tail_trim_green():
+        # Measured cont-smoke shape: boot rows + post-stop row have
+        # sessions_active=0 with 0 children — lifecycle facts outside the
+        # soak window; soak gates must trim them and PASS.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, teardown_tail=True)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=7200, lane_mode="continuous")
+            assert rc == 0, f"teardown-tail green rc={rc}\n{out}"
+            assert gate(summary, "ff4_children_count_constant")["status"] == "PASS"
+            assert gate(summary, "ff4_child_identity_continuity")["status"] == "PASS"
+            assert "soak_rows=" in gate(summary, "ff4_children_count_constant")["note"]
+
     case("all_green_qualification", t_all_green_qualification)
     case("rss_leak_fails", t_rss_leak_fails)
     case("frames_stall_fails", t_frames_stall_fails)
@@ -888,6 +915,7 @@ def main() -> int:
     case("slope_gates_evaluate_on_qualification_span", t_slope_gates_evaluate_on_qualification_span)
     case("cont_children_rampup_green", t_cont_children_rampup_green)
     case("cont_children_vanish_midsoak_fails", t_cont_children_vanish_midsoak_fails)
+    case("cont_teardown_tail_trim_green", t_cont_teardown_tail_trim_green)
 
     print(f"\n{len(failures)} failure(s)" if failures else "\nALL PASS")
     return 1 if failures else 0
