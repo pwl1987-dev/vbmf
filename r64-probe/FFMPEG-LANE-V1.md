@@ -183,6 +183,20 @@ bash run-long-ffmpeg-v1.sh cont-24h     # 资格档：同一 session 持续 8640
 smoke 规则同 v3：仅容忍 `ff2_rss_bounded`；verdict `SMOKE_PASS_NOT_QUALIFICATION`。
 连续资格档 target ≥ 7200s（analyzer 拒绝更短的非 smoke 档）。
 
+### 7.4 2026-12-12 窗口 A 首验修正（资格档执行前冻结；资格档行为不变）
+
+1. **斜率门有效窗下限 `SLOPE_MIN_WINDOW_S = 1800s`**：`ff3_rss_terminal_plateau`
+   与 `ff4_tree_rss_terminal_plateau` 在活动窗 < 1800s 时判 **NOT_APPLICABLE**
+   （如实入档，绝不静默 PASS）。依据：120s smoke 实测暖机斜率 +4.6MB/h——
+   2 分钟窗对 1.0MB/h 阈值无统计意义；资格档（2h/8h/24h/cont-24h，span
+   ≥ 7140s）恒高于下限，判定路径与阈值不变。
+2. **`ff4_children_count_constant` bring-up 裁剪**：活动窗首采样可能先于
+   ffmpeg 子进程 spawn（实测 0→pin 一次就位，此后恒定；child identity
+   continuity 门独立证明浸泡无变化）。评估自首个 `children == pin` 采样起；
+   其后任何偏离（含消失）仍 FAIL。
+3. 反例测试 40 → **44**（新增：斜率门短窗 N/A / 资格窗真评估 / bring-up 绿 /
+   浸泡中消失红）。
+
 连续档证据集说明：`samples.csv`（间隔行）、`continuity-events.jsonl`（空=通过）、
 `cont-start/stop-response.json`、`ff-observations.csv` + `ff-children.csv`、
 `latencies.txt`、`events.txt`（每 20 间隔≈10min 稀疏投影）、`ff-postrun*.json`。

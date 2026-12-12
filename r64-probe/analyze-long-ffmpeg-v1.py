@@ -88,12 +88,20 @@ SMOKE_PARAMS = (120, 6, 5)
 # The single failure a harness-smoke verdict may tolerate (verbatim v3 rule).
 SMOKE_TOLERATED_GATES = ("ff2_rss_bounded",)
 
+# Slope-validity floor: terminal-half OLS against a 1.0 MB/h threshold is
+# statistically meaningless below 30 minutes of active window (measured
+# 2026-12-12 on BMD: a 120s harness-smoke shows +4.6MB/h pure warm-up slope;
+# qualification rungs span 2h+ and are unaffected). Below the floor the slope
+# gates are NOT_APPLICABLE — recorded honestly, never silently PASSing.
+SLOPE_MIN_WINDOW_S = 1800
+
 VALID_SOAK_STATES = {"Ready", "Capturing"}
 
 
-def gate(name: str, ok: bool | None, note: str = "") -> dict[str, Any]:
-    return {"name": name, "status": "PASS" if ok is True else "FAIL" if ok is False else "NOT_MEASURED",
-            "note": note}
+def gate(name: str, ok: bool | None | str, note: str = "") -> dict[str, Any]:
+    status = ("PASS" if ok is True else "FAIL" if ok is False
+              else "NOT_APPLICABLE" if ok == "na" else "NOT_MEASURED")
+    return {"name": name, "status": status, "note": note}
 
 
 def mean(xs):
@@ -438,7 +446,14 @@ def layer_ff3_resource_trends(ev: Path, rows: list[dict[str, str]],
     metrics: dict[str, Any] = {}
     ts = [int(r["ts"]) for r in rows]
     rss = [int(r["rss_kb"]) / 1024 for r in rows]
-    if len(rows) >= 2:
+    span = ts[-1] - ts[0] if len(ts) >= 2 else 0
+    if len(rows) >= 2 and span < SLOPE_MIN_WINDOW_S:
+        metrics["rss_terminal_half_slope_mbph"] = None
+        metrics["rss_plateau_limit_mbph"] = plateau_limit
+        gs.append(gate("ff3_rss_terminal_plateau", "na",
+                       f"NOT_APPLICABLE span={span}s < {SLOPE_MIN_WINDOW_S}s "
+                       "slope-validity floor (short-window warm-up is not plateau evidence)"))
+    elif len(rows) >= 2:
         h = len(rows) // 2
         slope = ols_slope_per_hour(ts[h:], rss[h:])
         jumps = [rss[i] - rss[i - 1] for i in range(1, len(rss)) if rss[i] - rss[i - 1] >= 4.0]
@@ -493,18 +508,23 @@ def layer_ff4(ev: Path, window: list[dict[str, str]], expected_children: int,
     if len(pairs) >= 2:
         ts_l = [p[0] for p in pairs]
         vals = [p[1] for p in pairs]
-        if len(vals) >= TREE_SLOPE_SMOOTH_SAMPLES:
-            smooth = [mean(vals[max(0, i - TREE_SLOPE_SMOOTH_SAMPLES + 1): i + 1])
-                      for i in range(len(vals))]
-            smooth_note = f"rolling_mean({TREE_SLOPE_SMOOTH_SAMPLES})"
+        if ts_l[-1] - ts_l[0] < SLOPE_MIN_WINDOW_S:
+            gs.append(gate("ff4_tree_rss_terminal_plateau", "na",
+                           f"NOT_APPLICABLE span={ts_l[-1] - ts_l[0]}s < {SLOPE_MIN_WINDOW_S}s "
+                           "slope-validity floor (short-window warm-up is not plateau evidence)"))
         else:
-            smooth = vals
-            smooth_note = "raw(<10 samples)"
-        h = len(smooth) // 2
-        slope = ols_slope_per_hour(ts_l[h:], smooth[h:])
-        gs.append(gate("ff4_tree_rss_terminal_plateau", slope <= plateau_limit,
-                       f"terminal_half_slope={slope:.3f}MB/h limit={plateau_limit:g} "
-                       f"samples={len(pairs)} smoothing={smooth_note}"))
+            if len(vals) >= TREE_SLOPE_SMOOTH_SAMPLES:
+                smooth = [mean(vals[max(0, i - TREE_SLOPE_SMOOTH_SAMPLES + 1): i + 1])
+                          for i in range(len(vals))]
+                smooth_note = f"rolling_mean({TREE_SLOPE_SMOOTH_SAMPLES})"
+            else:
+                smooth = vals
+                smooth_note = "raw(<10 samples)"
+            h = len(smooth) // 2
+            slope = ols_slope_per_hour(ts_l[h:], smooth[h:])
+            gs.append(gate("ff4_tree_rss_terminal_plateau", slope <= plateau_limit,
+                           f"terminal_half_slope={slope:.3f}MB/h limit={plateau_limit:g} "
+                           f"samples={len(pairs)} smoothing={smooth_note}"))
     else:
         gs.append(gate("ff4_tree_rss_terminal_plateau", False,
                        f"valid_tree_samples={len(pairs)} (collector without ff_tree_rss_kb?)"))
@@ -578,11 +598,24 @@ def layer_ff4(ev: Path, window: list[dict[str, str]], expected_children: int,
     if lane_mode != "continuous":
         return gs
 
-    # Children count == topology pin for every active sample.
+    # Children count == topology pin for every soak sample. Bring-up trim
+    # (measured 2026-12-12): the first sample(s) may precede child spawn
+    # (count 0→pin once at session bring-up, constant thereafter — child
+    # identity continuity proves the soak is unchanged). Evaluation starts at
+    # the first sample where children == pin; ANY later deviation, including
+    # vanishing, still fails.
     counts = [_int_or_none(r, "ff_children") for r in window]
-    counts_ok = all(c == expected_children for c in counts)
-    gs.append(gate("ff4_children_count_constant", counts_ok,
-                   f"expected={expected_children} seen={sorted({c for c in counts if c is not None})}"))
+    start_idx = next((i for i, c in enumerate(counts) if c == expected_children), None)
+    if start_idx is None:
+        gs.append(gate("ff4_children_count_constant", False,
+                       f"expected={expected_children} never reached "
+                       f"(seen={sorted({c for c in counts if c is not None})})"))
+    else:
+        tail = counts[start_idx:]
+        counts_ok = all(c == expected_children for c in tail)
+        gs.append(gate("ff4_children_count_constant", counts_ok,
+                       f"expected={expected_children} bringup_trimmed_samples={start_idx} "
+                       f"seen_tail={sorted({c for c in tail if c is not None})}"))
 
     # Every child identity spans the whole window → no mid-rung media restart.
     id_first: dict[tuple[str, str], int] = {}
@@ -763,6 +796,7 @@ def main() -> int:
 
     failed = [g for g in gs if g["status"] == "FAIL"]
     missing = [g for g in gs if g["status"] == "NOT_MEASURED"]
+    not_applicable = [g for g in gs if g["status"] == "NOT_APPLICABLE"]
     if args.smoke:
         tolerated = [g["name"] for g in failed if g["name"] in SMOKE_TOLERATED_GATES]
         intolerable = [g["name"] for g in failed if g["name"] not in SMOKE_TOLERATED_GATES]
@@ -776,6 +810,7 @@ def main() -> int:
         "harness_smoke_only": args.smoke,
         "ff_verdict": qualification,
         "smoke_tolerated_failures": tolerated if args.smoke else [],
+        "not_applicable_gates": [g["name"] for g in not_applicable],
         "expected_topology": {"devices": expected_devices, "ff_children_dwell": expected_children},
         "gates": gs,
         "metrics": metrics,
@@ -786,7 +821,10 @@ def main() -> int:
         print("HARNESS_SMOKE_ONLY 120s/6-cycle toolchain chain check; NOT a qualification rung")
         if tolerated:
             print(f"SMOKE_TOLERATED {','.join(tolerated)} (known short-run diagnostic only)")
-    print(f"FF_VERDICT {qualification} (fail={len(failed)} missing={len(missing)})")
+    if not_applicable:
+        print(f"NOT_APPLICABLE {','.join(g['name'] for g in not_applicable)} "
+              f"(below {SLOPE_MIN_WINDOW_S}s slope-validity floor)")
+    print(f"FF_VERDICT {qualification} (fail={len(failed)} missing={len(missing)} na={len(not_applicable)})")
     if args.write_json:
         (ev / "ff-summary.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     return 0 if qualification in ("PASS", "SMOKE_PASS_NOT_QUALIFICATION") else 2

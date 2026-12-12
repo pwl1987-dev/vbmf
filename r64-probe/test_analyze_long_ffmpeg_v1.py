@@ -108,11 +108,13 @@ def write_identity(ev: Path, *, identity_ok=True) -> None:
 
 def write_sidecar(ev: Path, ts_list: list[int], *, devices=3, sidecar_ok=True,
                   sidecar_state=None, children=2, tree_leak=False,
-                  protected_midrun_lost=False, runtime_exit=False) -> None:
+                  protected_midrun_lost=False, runtime_exit=False,
+                  children_series=None) -> None:
     srows = []
     states = sidecar_state or (["Capturing"] * len(ts_list))
     for i, ts in enumerate(ts_list):
         ok = sidecar_ok and not (runtime_exit and i >= len(ts_list) // 2)
+        kids = children_series[i] if children_series is not None else children
         srows.append({
             "ts": str(ts),
             "rss_kb": str(bounded_oscillation(i, 100_000)),
@@ -124,7 +126,7 @@ def write_sidecar(ev: Path, ts_list: list[int], *, devices=3, sidecar_ok=True,
             "dropped": "0", "clock_lost": "0",
             "runtime_status": "200" if ok else "0", "runtime_latency_ms": "1.5",
             "sessions_total": "1", "sessions_active": "1", "inputs_active": "2",
-            "ff_children": str(children),
+            "ff_children": str(kids),
             "ff_tree_rss_kb": str(260_000 + i * 40_000 if tree_leak
                                   else bounded_oscillation(i, 260_000)),
             "ff_frames_total": str(300 * (i + 1)),
@@ -239,7 +241,8 @@ def build_cont_evidence(root: Path, *, target=7200, dwell=28, children=2,
                         protected_midrun_lost=False, protected_ok=True,
                         residue_ok=True, driver_postrun_ok=True, latency_ok=True,
                         events_ok=True, sidecar_ok=True, identity_ok=True,
-                        sidecar_state=None) -> Path:
+                        sidecar_state=None, children_rampup=False,
+                        children_drop_at=None) -> Path:
     """Continuous-lane evidence: ONE session held for the whole rung."""
     if sidecar_span is None:
         sidecar_span = target
@@ -295,10 +298,19 @@ def build_cont_evidence(root: Path, *, target=7200, dwell=28, children=2,
     ts_list = [2_000_000 + i * side_step for i in range(n_side)]
     if runtime_exit:
         ts_list = ts_list[: n_side // 2]  # sidecar series also ends early
+    kids_series = None
+    if children_rampup or children_drop_at is not None:
+        # children-count knobs live on the OBSERVATION window (ff_children
+        # column), which is what ff4_children_count_constant reads.
+        kids_series = [children] * len(ts_list)
+        if children_rampup and kids_series:
+            kids_series[0] = 0  # sample before ffmpeg children spawn (bring-up)
+        if children_drop_at is not None:
+            kids_series[children_drop_at] = 0  # mid-soak vanishing: must FAIL
     write_sidecar(ev, ts_list, devices=devices, sidecar_ok=sidecar_ok,
                   sidecar_state=sidecar_state, children=children,
                   tree_leak=tree_leak, protected_midrun_lost=protected_midrun_lost,
-                  runtime_exit=runtime_exit)
+                  runtime_exit=runtime_exit, children_series=kids_series)
     write_children_csv(ev, ts_list, children=children,
                        child_rss_leak=child_rss_leak, zombie=zombie,
                        identity_break=identity_break, pid_reuse=pid_reuse)
@@ -780,6 +792,58 @@ def main() -> int:
                                        target=300, lane_mode="continuous")
             assert rc == 2, "continuous qualification rungs start at 7200s"
 
+    def t_slope_gates_na_below_floor():
+        # 120s churn smoke: slope gates are NOT_APPLICABLE (below the
+        # 1800s slope-validity floor), never silently PASSing.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_evidence(root, target=120, sidecar_span=130)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=120, cycles=6, smoke=True)
+            assert rc == 0, f"na smoke rc={rc}\n{out}"
+            assert gate(summary, "ff3_rss_terminal_plateau")["status"] == "NOT_APPLICABLE"
+            assert gate(summary, "ff4_tree_rss_terminal_plateau")["status"] == "NOT_APPLICABLE"
+            assert summary["not_applicable_gates"] == ["ff3_rss_terminal_plateau",
+                                                       "ff4_tree_rss_terminal_plateau"]
+            assert summary["ff_verdict"] == "SMOKE_PASS_NOT_QUALIFICATION"
+
+    def t_slope_gates_evaluate_on_qualification_span():
+        # 2h-span green churn fixture: slope gates must actually EVALUATE
+        # (qualification windows are never below the floor).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_evidence(root, cycles=10, target=7200, sidecar_span=7200)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=7200, cycles=10)
+            assert rc == 0, f"qualification span rc={rc}\n{out}"
+            assert gate(summary, "ff3_rss_terminal_plateau")["status"] == "PASS"
+            assert gate(summary, "ff4_tree_rss_terminal_plateau")["status"] == "PASS"
+            assert summary["not_applicable_gates"] == []
+
+    def t_cont_children_rampup_green():
+        # First soak sample may precede child spawn (count 0→pin once at
+        # bring-up); evaluation starts at the first sample == pin.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, children_rampup=True)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=7200, lane_mode="continuous")
+            assert rc == 0, f"rampup green rc={rc}\n{out}"
+            g = gate(summary, "ff4_children_count_constant")
+            assert g["status"] == "PASS", g
+            assert "bringup_trimmed_samples=1" in g["note"]
+
+    def t_cont_children_vanish_midsoak_fails():
+        # Children vanishing mid-soak must FAIL even after bring-up trim.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev = build_cont_evidence(root, target=7200, children_drop_at=12)
+            rc, summary, out = run_analyzer(ev, root / "topology.json",
+                                            target=7200, lane_mode="continuous")
+            assert rc == 2, f"mid-soak vanish must fail rc={rc}\n{out}"
+            assert gate(summary, "ff4_children_count_constant")["status"] == "FAIL"
+            assert summary["ff_verdict"] == "FAIL"
+
     case("all_green_qualification", t_all_green_qualification)
     case("rss_leak_fails", t_rss_leak_fails)
     case("frames_stall_fails", t_frames_stall_fails)
@@ -820,6 +884,10 @@ def main() -> int:
     case("cont_session_uuid_change_fails", t_cont_session_uuid_change_fails)
     case("cont_phase_break_fails", t_cont_phase_break_fails)
     case("cont_smoke_profile_rules", t_cont_smoke_profile_rules)
+    case("slope_gates_na_below_floor", t_slope_gates_na_below_floor)
+    case("slope_gates_evaluate_on_qualification_span", t_slope_gates_evaluate_on_qualification_span)
+    case("cont_children_rampup_green", t_cont_children_rampup_green)
+    case("cont_children_vanish_midsoak_fails", t_cont_children_vanish_midsoak_fails)
 
     print(f"\n{len(failures)} failure(s)" if failures else "\nALL PASS")
     return 1 if failures else 0
