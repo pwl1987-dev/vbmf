@@ -123,6 +123,16 @@ bash r64-probe/run-long-ffmpeg-v1.sh cont-24h       # 资格：churn 阶梯 + �
 7. **PTS 连续性在本 lane 不可测**（/health 只暴露逐 handle 帧计数器，无逐帧
    PTS 回读）：帧计数严格递增是本 lane 的媒体推进信号；PTS 级停滞/回绕若发生
    而帧计数仍在增长，则本 lane 探测不到——此为诚实缺席，登记为本 lane 边界。
+8. **bootstrap 占位租约 TTL 60s（2026-12-12 窗口 A 首验实测修正）**：生产组合
+   引导时对全部发现设备 acquire 占位租约（owner="bootstrap"，TTL 60s），而
+   preflight LeaseConflict 只查 `is_key_active`（无属主豁免）⇒ TTL 内
+   start_session 一律 retryable-Fail。真机实测（BMD）：t+2s Fail、t+77s
+   preflight 全过且双路 ffmpeg ~25fps 推进。driver 在 agent 就绪后固定等待
+   **65s**（TTL 60s + 5s 余量）才允许首次 dispatch；每次 agent 引导只等一次，
+   会话自持租约不受影响。同轮修正 v1 预存工具缺陷：`start_session` 曾以
+   `$( )` 调用，`RESP_LAST` 困在子 shell ⇒ probe/churn/cont 全部在判定前中止
+   （2026-12-11 线协议验证只覆盖 query/capabilities，未覆盖该路径）。两修正
+   均在资格档执行前落地（修正依据=窗口 A §5.0 首验实测，无资格证据被改动）。
 
 ## 7. v1.1 新增判据（阈值在资格测试之前冻结于此）
 

@@ -235,6 +235,11 @@ bash run-long-ffmpeg-v1.sh cont-smoke   # 连续档工具链链路验证（非�
 - 这是 PR-STAB-01-FF v1.1 工具链**首次真机执行**（此前只有隔离端口线协议验证与
   40/40 反例测试）。工具缺陷按缺陷流程处理：修复回 main exact-HEAD、CI 绿后
   重新同步到 `~/vbmf-candidates/ff-lane-v1/` 再重验；不得在 BMD 上就地改工具。
+  **2026-12-12 首验已按此流程修两处并回 main**：①driver `start_session` 曾以
+  `$( )` 调用致 `RESP_LAST` 困在子 shell（probe/churn/cont 全部判定前中止）；
+  ②bootstrap 占位租约 TTL 60s 内 start_session retryable-Fail（LeaseConflict
+  无属主豁免）——driver 现在 agent 就绪后固定等待 65s 再首次 dispatch（实测
+  t+2s Fail / t+77s 过，且双路 ~25fps 推进；每 rung 开销 +65s，已计入预算）。
 - probe 因无真实 SDI 输入信号失败 ⇒ 如实登记（§5.1 同口径），帧相关项 NOT_RUN；
   该情形下资格档（窗口 B）无从执行，窗口 A 继续不依赖信号的项，报告如实写明。
 - 首验证据属窗口 A；窗口 B 仍按 §7.2 完整重走 probe→…→cont-24h（绑定窗口 B
@@ -249,7 +254,7 @@ for i in $(seq 1 120); do
 import json,sys
 try: h=json.load(sys.stdin)
 except Exception: raise SystemExit(1)
-ok = h.get("state") in ("Ready","Capturing") and h.get("devices")==3
+ok = h.get("state") in ("Ready","Degraded","Starting","Capturing") and h.get("devices")==3
 raise SystemExit(0 if ok else 1)' && { echo READY; break; }
   sleep 0.5
 done
@@ -297,13 +302,18 @@ ls -l /proc/*/fd 2>/dev/null | grep blackmagic || echo no_device_fds
 
 ### 5.3 就绪判定（readiness = 实际 Runtime 状态，不是 HTTP 200）
 
+> **2026-12-12 真机实测口径**：生产组合**空闲态为 `Degraded`**（agent_state 折叠
+> 语义，0 会话时正常，非故障）；会话期 `Starting → Capturing`（~8s 内到
+> Capturing，双路 ~25fps）。readiness 判据据此接受
+> {Ready, Degraded, Starting, Capturing}（devices==3 不变）。
+
 ```bash
 for i in $(seq 1 120); do
   curl -s http://127.0.0.1:8080/health | python3 -c '
 import json,sys
 try: h=json.load(sys.stdin)
 except Exception: raise SystemExit(1)
-ok = h.get("state") in ("Ready","Capturing") and h.get("devices")==3
+ok = h.get("state") in ("Ready","Degraded","Starting","Capturing") and h.get("devices")==3
 raise SystemExit(0 if ok else 1)' && break
   sleep 0.5
 done

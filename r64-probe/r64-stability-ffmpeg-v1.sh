@@ -267,11 +267,15 @@ PYEOF
 )
 }
 
-start_session() { # → echoes cid; response in $RESP_LAST
+start_session() { # runs in CURRENT shell; cid persisted to $EV/.last-start-cid;
+  # response left in $RESP_LAST. Never call via $( ): command substitution
+  # would run this in a subshell and lose RESP_LAST (W2-BMD-01 window-A
+  # first-run defect: probe/churn/cont all aborted with empty status before
+  # the dispatch was even judged).
   local cid
   cid=$(python3 -c 'import uuid;print(uuid.uuid4())')
   dispatch "$cid" "start_session" "$INTENT_TARGET"
-  echo "$cid"
+  printf '%s\n' "$cid" > "$EV/.last-start-cid"
 }
 
 stop_active_session() { # → echoes cid; response in $RESP_LAST
@@ -362,6 +366,16 @@ done
 [ "$ok" = "1" ] || { echo "service not ready" > "$EV/abort.txt"; kill "$SVC_PID" 2>/dev/null; exit 2; }
 cp "$EV/health0.json" "$EV/health.json"
 
+# ── 1b. bootstrap 占位租约 TTL 等待（W2-BMD-01 窗口 A 首验实测修正）──
+# 生产组合引导时对全部发现设备 acquire 占位租约（owner="bootstrap"，TTL 60s），
+# 而 preflight LeaseConflict 只查 is_key_active（无属主豁免）：TTL 内
+# start_session 一律 retryable-Fail。真机实测（BMD 2026-12-12）：t+2s Fail、
+# t+77s preflight 全过且双路 ffmpeg ~25fps 推进。故 agent 就绪后固定等待 65s
+# （TTL 60s + 5s 余量）才允许首次 dispatch；每次 agent 引导只等一次，后续
+# cycle 的会话自持租约不受影响。
+echo "bootstrap_placeholder_lease_wait=65s (TTL 60s + 5s margin; measured 2026-12-12)" >> "$EV/header.txt"
+sleep 65
+
 # ── 2. 授权输入发现: 快照 ports[] 中 direction==input 的去重 canonical UUID ──
 # （真机线形实证 2026-12-11: capabilities 在无观测源时恒为 unknown/"unknown"，
 # 不是授权信号；授权输入面 = 生产组合 PortRegistry 的 input ports。）
@@ -389,7 +403,8 @@ PROT_BEFORE=$(protected_cmdline "$PROTECTED_PID")
 
 if [ "$MODE" = "probe" ]; then
   # ── P. 探针模式: 单生命周期 + 拓扑钉扎（非资格档; 无信号即如实失败）──
-  CID_S=$(start_session)
+  start_session
+  CID_S=$(cat "$EV/.last-start-cid")
   echo "$RESP_LAST" > "$EV/probe-start-response.json"
   S_STATUS=$(status_of "$RESP_LAST")
   [ "$S_STATUS" = "executed" ] || { echo "probe start_session not executed: $S_STATUS" > "$EV/abort.txt"; kill "$SVC_PID" 2>/dev/null; exit 2; }
@@ -496,7 +511,8 @@ fail_fast() { # fail_fast <reason>
 # churn 循环仅用于非 continuous 档（continuous 在下方 §4c 自己的块里）
 if [ "$MODE" != "continuous" ]; then
 for c in $(seq 1 "$CYCLES"); do
-  CID_S=$(start_session)
+  start_session
+  CID_S=$(cat "$EV/.last-start-cid")
   printf '%s\n' "$RESP_LAST" >> "$LOGS"
   S_STATUS=$(status_of "$RESP_LAST")
   [ "$S_STATUS" = "executed" ] || fail_fast "cycle=$c start_session not executed: $S_STATUS"
@@ -546,7 +562,8 @@ if [ "$MODE" = "continuous" ]; then
   CONT_EVENTS="$EV/continuity-events.jsonl"; : > "$CONT_EVENTS"
   SAMP="$EV/samples.csv"
   echo "interval,ts,rss_kb,fd,threads,dropped,clock_lost,ff_children_dwell,frames_v_start,frames_v_end,session_uuid,phase" > "$SAMP"
-  CID_S=$(start_session)
+  start_session
+  CID_S=$(cat "$EV/.last-start-cid")
   S_STATUS=$(status_of "$RESP_LAST")
   [ "$S_STATUS" = "executed" ] || fail_fast "continuous start_session not executed: $S_STATUS"
   echo "$RESP_LAST" > "$EV/cont-start-response.json"
