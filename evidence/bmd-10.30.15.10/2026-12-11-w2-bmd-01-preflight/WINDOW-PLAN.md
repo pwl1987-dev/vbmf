@@ -1,7 +1,13 @@
-# W2-BMD-01 维护窗口执行清单（待 owner 授权）
+# W2-BMD-01 测试机验收执行清单（owner 已确认测试机属性）
 
-> 状态：**DRAFT — NOT AUTHORIZED**。本文件是执行前清单；未获 owner 明确窗口授权前，
-> 不停止/重启生产 agent、不占用 DeckLink、不切换播出信号、不替换生产制品。
+> 状态：**READY — 等 owner 开跑指令**。**2026-12-12 owner 确认：BMD（lytv，
+> 10.30.15.10）= 开发/验证测试机**——无实际播出业务依赖、无下游播出路由，
+> 不存在"窗口起止时间 / 现场播出安全确认"概念。机上"生产 agent"实为**参考部署**
+> （`/health Ready devices=3 active_pipelines=0`，未推任何流）；protected output
+> 为合成测试图（videotestsrc ball），非节目信号。本清单**保留**的是硬件/验收纪律
+> （fail-closed preflight、protected 所有权探针、变更前备份、NOT_RUN 诚实、
+> CI runner 让位），**删除**的是播出安全仪式（播控人员、现场画面确认、广播窗口
+> 语义）。全部步骤经 SSH 远程执行，无需现场人员。
 >
 > 适用候选：source `fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac`；
 > production binary `e2f88617…ee958b`；features `bmd,ffmpeg-backend`；
@@ -9,15 +15,17 @@
 
 ## 0. 进入窗口的硬门（任一不满足则不开窗）
 
-1. owner 明确授权独占窗口，并指定窗口起止时间、可停/不可停业务、现场联系人。
+1. owner 明确开跑指令（测试机无窗口起止时间/播出安全确认概念；唯一前置是 owner
+   知悉并同意本清单占用该机媒体栈与 CI runner 的时段）。
 2. D1 已裁决：v3 长稳绑定 GStreamer lane 还是新增 FFmpeg lane；未裁决只做短程验收，
    不启动 2h/8h/24h。
 3. D2 已裁决：是否替换控制面/Web；默认只替换 media-agent。
 4. D5 已解决：提供一次性 operator API key/session，或授权创建临时 test identity。
 5. 生产备份完成且校验可读（§1.2 第 7 步全绿，失败即不开窗）；回滚制品
    `0.1.0-885b766` 复核通过。
-6. 受保护 output 基线重建方案与现场输出路由确认（§3：现场必须实际看到 device-2
-   输出画面）；不触碰实际播出信号。
+6. protected output = **通道所有权探针**（§3）：窗口内重建合成测试图并记录真实
+   PID/fd，用于证明候选不越权占用 device-2——它不是播出保护对象（测试机无下游
+   路由），无需现场看画面。
 7. 无其他 Writer；`/opt/vbmf-dev/repo`、PR #116、冻结 Contract 不改。
 8. **GitHub BMD runner 不与硬件认证争用**：窗口内 rung 执行前确认 self-hosted
    runner `vbmf-bmd-media` 已停/离线（`systemctl` 单元或 runner 进程不活跃），
@@ -134,9 +142,9 @@ for i in $(seq 1 30); do kill -0 "$PID" || { echo "PROTECTED_DIED"; break; }; sl
 ```
 
 窗口验收记录必须包含：新 PID、启动时间、argv、owner、`device-number` 与物理
-`MINI-MON-4K`（04:00.0）对应、**真实视频信号与输出路由确认**（现场播控人员确认
-监视器/下游路由确实收到 device-2 输出画面——测试图 ball 可见；不可见即不开窗）、
-输出连续性、验收期间中断/抢占情况。
+`MINI-MON-4K`（04:00.0）对应、输出连续性、验收期间中断/抢占情况。**无需现场看
+画面**（测试机无下游路由）；若该机 card output 恰接有本地监视器，画面可见与否由
+使用方自便，不作为开跑条件。
 
 ## 4. 部署候选 media-agent（非激活安装 → 校验 → 显式 promote）
 
@@ -438,8 +446,8 @@ bash run-long-ffmpeg-v1.sh cont-24h  # 资格：churn 阶梯 256/1019/3055 cycle
 | 项 | 值 |
 |---|---|
 | Writer | 本 Agent（唯一 Writer） |
-| 授权 | owner 明确窗口时间 + 现场播出安全确认（D1=A/D2/D5 已于 2026-12-11 确认） |
-| 现场配合 | owner/播出值班确认输出路由与可停范围；§3 重建后实际看到 device-2 画面 |
+| 授权 | owner 开跑指令（BMD=开发测试机，2026-12-12 owner 确认；无播出安全确认概念；D1=A/D2/D5 已于 2026-12-11 确认） |
+| 现场配合 | 无需现场人员，全部 SSH 远程执行；物理前置=真实 SDI 输入信号源（发生器或环接缆线），无源则信号项 NOT_RUN |
 | **窗口 A** | 备份+停生产+protected 重建+部署+短程实机矩阵+故障恢复+回滚演练+恢复生产 ≈ **4–6h**（连续占用） |
 | **窗口 B** | FF lane 长稳认证真实 wall-clock ≈ **66–67h ≈ 2 天 18 小时**（连续授权占用）：probe/smoke/cont-smoke ≈ 0.2h + churn 2h/8h/24h rung 实测 ≈ 2.4/9.6/28.9h 合计 ≈41h（每 cycle ≈34s，34h 仅是 target 之和）+ cont-24h 24.0h + rung 间分析/恢复/间歇 ≈ 1–2h；owner 另要求 cont-2h/cont-8h 资格档再加 ≈ +10h。不把 34h 冒充全部验收时间（与开窗准入报告同一口径） |
 | 证据 | 窗口目录 `evidence/bmd-10.30.15.10/<date>-w2-bmd-01-<tag>/`，逐文件 sha256，绑定 exact commit/binary/DV/kernel |
@@ -451,7 +459,7 @@ bash run-long-ffmpeg-v1.sh cont-24h  # 资格：churn 阶梯 256/1019/3055 cycle
 
 | # | 核对项 | 判据 | 状态 |
 |---|---|---|---|
-| 1 | owner 授权 | 窗口 A 起止时间 + 可停业务清单 + 现场联系人 + 播出安全确认 | **待 owner（唯一阻塞）** |
+| 1 | owner 开跑指令 | 测试机无窗口时间/播出确认概念（2026-12-12 owner 确认）；owner 知悉占用时段（媒体栈 + BMD CI 排队 ≈4–6h） | **待 owner 一句话开跑（唯一前置）** |
 | 2 | 候选冻结未变 | source `fc7abfa8…`、binary `e2f88617…`、归档 `bbd0deb7…`（BMD 现场重算，不引用历史值） | 已冻结 |
 | 3 | 工具 exact-HEAD | r64-probe 四件 + ops/standalone 两件 sha256 == main HEAD；exact-HEAD CI 全绿 | 本修订后复验 |
 | 4 | 安装/切换/回滚负例 | `install-failure-matrix.sh` 全绿：staged 成功不切 current、promote 失败/篡改不切换、重装拒绝、双向回滚 | **53/53**（2026-12-12，GNU/Linux 实测） |
@@ -459,7 +467,7 @@ bash run-long-ffmpeg-v1.sh cont-24h  # 资格：churn 阶梯 256/1019/3055 cycle
 | 6 | 备份可读 | §1.2 第 7 步四门全绿（失败 ⇒ 不停生产） | 窗口内第 1 步 |
 | 7 | runner 离线 | `vbmf-bmd-media` 不活跃；每次 rung/首验前复查 | 窗口内 §2-0 |
 | 8 | 端口/设备释放 | 停产后无 :8080/:50051 监听、无 ffmpeg/gst 残留、无 blackmagic fd | 窗口内 §2-3 |
-| 9 | protected output | 重建成功 + **现场实际看到** device-2 画面（不可见即不开窗） | 窗口内 §3 |
+| 9 | protected output 探针 | 重建成功 + 真实 PID/fd 记录 + ≥5min 存活（SSH 远程验证；测试机无下游路由，无需看画面） | 窗口内 §3 |
 | 10 | staged 安装与激活前校验 | §4.2–§4.4：current 全程指生产；六环 + 字节核对全过；失败 ⇒ §9 退出（无需回滚动作） | 窗口内 §4 |
 | 11 | harness 首验端口门 | §5.0 首行 FREE 门（PORTS_HELD_BEFORE_HARNESS 即中止） | 窗口内 §5.0 |
 | 12 | 工具链真机首验 | probe→smoke→cont-smoke 全链路通过；工具缺陷 ⇒ 缺陷流程（main 修复 + CI + 重同步），不硬跑 | 窗口内 §5.0 |
@@ -468,4 +476,8 @@ bash run-long-ffmpeg-v1.sh cont-24h  # 资格：churn 阶梯 256/1019/3055 cycle
 | 15 | 恢复生产 | `switch-current.sh 0.1.0-885b766` + 启动 + readiness + 现场确认播出正常 | 窗口内 §8 |
 
 > GO 判定：#1–#5 全部满足（#3 在本修订 exact-HEAD CI 绿后成立）→ 等 owner 给
-> #1 即可开窗；窗口内 #6–#9 顺序全绿才进入部署段。
+> #1 即可开跑；窗口内 #6–#9 顺序全绿才进入部署段。
+>
+> **另一物理前置（影响资格档，不影响窗口 A 结构）**：真实 SDI 输入信号源。§5.1
+> 信号项与窗口 B 帧推进门需要真实 buffer（发生器或本卡 output→input 环接）；
+> 测试台无源 ⇒ 如实 NOT_RUN，窗口 B 无从执行（见 §7）。

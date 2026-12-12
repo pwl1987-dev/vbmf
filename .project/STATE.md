@@ -13,7 +13,7 @@
 
 ## 1. Current Phase
 
-**W2 软件面已收口；W2-BMD-01 预检+FF lane 工具 v1.1 终审准入完成；2026-12-12 开窗前执行时序缺陷两处已关闭（WINDOW A GO）；owner 已确认 D1–D5，等窗口时间与现场安全确认开窗口 A。**
+**W2 软件面已收口；W2-BMD-01 预检+FF lane 工具 v1.1 终审准入完成；开窗前时序缺陷已关闭；2026-12-12 owner 确认 BMD=开发/验证测试机（无播出业务/下游路由，"窗口时间/播出安全确认"概念不存在）⇒ 唯一前置 = owner 开跑指令。**
 
 - 产品定位不变：Broadcast Runtime / Fabric；standalone first；与 `media-digital-*` compatible, not dependent；
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
@@ -31,8 +31,11 @@
 - 当前候选：exact source `fc7abfa`；release binary `e2f88617…958b`（可复现）；gates `8e2736d0…`；
   可部署归档 `bbd0deb7…`；候选 Fastify/Web 镜像已构建但未部署。**终审补强未改任何 Runtime 产品代码，
   候选 binary SHA 不变。**
-- **阻塞**：仅剩 owner 给出窗口 A 具体起止时间 + 现场播出安全确认（输出路由/可停范围/联系人）。
-  工具 fail-closed 结构性保证只在窗口内可运行。
+- **阻塞（2026-12-12 修订）**：owner 确认 **BMD=开发/验证测试机**（protected output
+  为合成测试图、参考部署 active_pipelines=0、无下游播出路由）⇒ "窗口起止时间/
+  现场播出安全确认"概念不存在。唯一剩余前置 = **owner 开跑指令**；物理前置 =
+  真实 SDI 输入信号源（发生器或本卡 output→input 环接；无源 ⇒ 信号项 NOT_RUN，
+  churn/cont 资格档无从执行）。工具 fail-closed 结构性保证只在窗口内可运行。
 - 不自行宣称 COMPLETE / stability verified；BMD 证据必须绑定 exact commit / binary / Desktop Video / kernel。
 
 ## 2. Last Completed
@@ -121,7 +124,8 @@
 
 未执行 / 阻塞：
 - 真实 DeckLink/SDI、protected output 重建、候选部署、短程实机、回滚演练、
-  churn 2h/8h/24h、cont-24h 全部未执行 ⇒ 窗口 A / 窗口 B 待 owner 时间与现场确认。
+  churn 2h/8h/24h、cont-24h 全部未执行 ⇒ 待 owner 开跑指令（测试机）；
+  SDI 信号源物理可用性待确认（无源 ⇒ 资格档无从执行）。
 - FF lane churn 阶梯资格档在 BMD 上从未端到端执行过（此前 MODE bug；已修，但
   smoke 链路真机验证也留窗口 A 首项执行）。
 
@@ -153,8 +157,10 @@
 
 ## 4. Next Task
 
-1. **owner 给出窗口 A 具体起止时间 + 现场播出安全确认**（输出路由、可停业务、现场联系人；
-   D1–D5 已于 2026-12-11 全部确认）。未获时间与现场确认前不执行任何生产停机/硬件操作。
+1. **owner 开跑指令**（BMD=开发测试机，2026-12-12 owner 确认；无播出确认概念；
+   D1–D5 已于 2026-12-11 全部确认）。开跑前唯一待确认的物理事实 = 真实 SDI 输入
+   信号源是否可用（无源则信号项 NOT_RUN，窗口 B 资格档无从执行）。未获开跑指令前
+   不执行任何停服务/硬件操作。
 2. **窗口 A**（≈4–6h）按 `WINDOW-PLAN.md` §1–§6 + §11 核对表：备份（校验失败即不开窗）→
    runner 让位 → 停生产 → protected output 重建（新 PID + 现场看到 device-2 画面）→
    候选非激活安装 `--no-activate` → 激活前字节/provenance 校验（失败即 §9 退出，无需回滚）→
@@ -328,7 +334,7 @@ CI 事实记录：
 | 12 | `W2-CI-01` 文档门禁 | DONE | `e960db5`；全量 docs PASS + CI lane |
 | 13 | `W2-BMD-01` 预检（制品/环境/隔离冒烟/窗口清单） | DONE | `2026-12-11-w2-bmd-01-preflight/`；生产未动 |
 | 14 | `W2-BMD-01` FF lane 验收工具 v1.1（终审准入补强：连续媒体档 + 子进程资源判据 + MODE bug 修复） | DONE | 40 例反例 ALL PASS；阈值冻结于 FFMPEG-LANE-V1 §7；Runtime 零改动；CI 以本 HEAD 为准 |
-| 15 | `W2-BMD-01` 实机窗口（部署/短程/回滚/长稳） | BLOCKED | D1–D5 已确认；等 owner 窗口 A 时间 + 现场播出安全确认 |
+| 15 | `W2-BMD-01` 实机窗口（部署/短程/回滚/长稳） | BLOCKED | BMD=测试机（2026-12-12 owner 确认）；等 owner 开跑指令；SDI 信号源可用性待确认 |
 | 17 | `W2-BMD-01` 开窗前执行时序修订（staged 安装/promote + 端口 fail-closed + WINDOW-PLAN §5 状态机/§11 核对表/§10 预算 66–67h） | DONE | installer 矩阵 53/53（GNU/Linux）+ 端口门 11/11；v3 链与 FF 判据字节不动；Runtime 零改动；CI 以本 HEAD 为准 |
 | 16 | 长稳 lane 裁决（GStreamer v3 vs FFmpeg lane） | RESOLVED | D1=A（2026-12-11 owner 确认）；执行 WINDOW-PLAN §7.2 |
 | — | Backlog：force-release / GStreamer HLS / ENDLIST / control-plane required / 全量 docs required | BACKLOG | 产品/架构/owner 裁决 |
