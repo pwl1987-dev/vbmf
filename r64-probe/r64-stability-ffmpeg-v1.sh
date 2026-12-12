@@ -181,7 +181,11 @@ ff_children() { # direct ffmpeg children of the runtime pid
 }
 
 protected_cmdline() {
-  [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" || true
+  # trailing whitespace normalized (strip) so before/after captures compare
+  # equal — residue_record's python side strips; the bash tr side previously
+  # kept cmdline's final NUL as a trailing space and the string compare
+  # always mismatched (W2-BMD-01 probe r2 first-run defect).
+  [ -r "/proc/$1/cmdline" ] && tr '\0' ' ' < "/proc/$1/cmdline" | sed -e 's/[[:space:]]*$//' || true
 }
 
 wait_phase() { # wait_phase <phase> <timeout_s> → 0 on reached
