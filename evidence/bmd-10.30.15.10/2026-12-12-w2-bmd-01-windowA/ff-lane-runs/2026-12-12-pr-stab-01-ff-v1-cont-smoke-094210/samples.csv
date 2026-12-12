@@ -1,0 +1,5 @@
+interval,ts,rss_kb,fd,threads,dropped,clock_lost,ff_children_dwell,frames_v_start,frames_v_end,session_uuid,phase
+1,1797039824,8224,9,11,0,0,2,0,1378,40085eea-b7b7-4a2c-82db-bea1600fbbbb,running
+2,1797039852,8224,9,11,0,0,2,1378,2779,40085eea-b7b7-4a2c-82db-bea1600fbbbb,running
+3,1797039881,8224,9,11,0,0,2,2779,4203,40085eea-b7b7-4a2c-82db-bea1600fbbbb,running
+4,1797039909,8224,9,11,0,0,2,4203,5630,40085eea-b7b7-4a2c-82db-bea1600fbbbb,running

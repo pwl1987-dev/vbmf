@@ -1,0 +1,13 @@
+date=2026-12-12T09:08:29+08:00
+mode=probe
+source_commit=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+bin_path=/opt/vbmf/0.1.0-fc7abfa/bin/media-agent
+bin_sha256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+manifest_path=/etc/vbmf/device-binding.json
+manifest_sha256=712b580a182b2d20fa1fa8f12c35e53f1032db7c2e00e3c0e3e45609eeb86b9f
+machine_id=709ceacda35847a6b61350397eef8a39
+rpc_bind=127.0.0.1:50051
+cycles=0 dwell=28s replay_every=5
+cont_seconds=n/a (continuous mode holds ONE session for this many seconds)
+protected_pid=3226776
+predicate=acceptance lives in analyze-long-ffmpeg-v1.py (thresholds copied verbatim from v3); driver is evidence-producer only

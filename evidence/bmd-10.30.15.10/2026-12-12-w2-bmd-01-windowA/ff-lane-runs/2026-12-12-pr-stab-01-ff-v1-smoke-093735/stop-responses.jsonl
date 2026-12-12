@@ -1,0 +1,6 @@
+{"classification": null, "command_id": "d50123cf-e9a8-487a-8c44-beacdb14881f", "detail": null, "kind": "stop_session", "status": {"status": "executed"}}
+{"classification": null, "command_id": "01ebc828-a560-447f-8240-3cb9f06af276", "detail": null, "kind": "stop_session", "status": {"status": "executed"}}
+{"classification": null, "command_id": "72de4bcb-c007-475f-bb18-66ab448d271d", "detail": null, "kind": "stop_session", "status": {"status": "executed"}}
+{"classification": null, "command_id": "cc7ee0f6-bc1b-4bc0-b8f4-a24c8208f020", "detail": null, "kind": "stop_session", "status": {"status": "executed"}}
+{"classification": null, "command_id": "b2f110f0-ae74-4dcc-8cee-f30dfacf1e28", "detail": null, "kind": "stop_session", "status": {"status": "executed"}}
+{"classification": null, "command_id": "a31f26a8-a3ad-4c88-94a5-636adb17587d", "detail": null, "kind": "stop_session", "status": {"status": "executed"}}

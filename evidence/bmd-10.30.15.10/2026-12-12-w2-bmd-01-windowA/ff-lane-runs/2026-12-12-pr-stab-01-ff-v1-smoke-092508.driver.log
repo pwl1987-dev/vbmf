@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "<stdin>", line 3, in <module>
+NameError: name 'sys' is not defined. Did you forget to import 'sys'?
+Traceback (most recent call last):
+  File "<stdin>", line 3, in <module>
+NameError: name 'sys' is not defined. Did you forget to import 'sys'?
+Traceback (most recent call last):
+  File "<stdin>", line 3, in <module>
+NameError: name 'sys' is not defined. Did you forget to import 'sys'?

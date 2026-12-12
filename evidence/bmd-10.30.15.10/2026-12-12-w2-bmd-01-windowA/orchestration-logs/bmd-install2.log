@@ -1,0 +1,72 @@
+── 4.1 制品复核（BMD 现场重算）──
+bbd0deb7dbf092d2c4845f724e48fa62c5d7d07838fc869267ef1d9c64b23d8f  /home/lytv/vbmf-candidates/fc7abfa/vbmf-fc7abfa.tar.gz
+embedded=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+EMBEDDED_MATCH
+e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b  /home/lytv/vbmf-candidates/fc7abfa/bin/media-agent
+── 4.2 非激活安装（--no-activate，含 release 构建）──
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.47
+   Compiling serde_core v1.0.229
+   Compiling glob v0.3.4
+   Compiling prettyplease v0.2.37
+   Compiling libc v0.2.189
+   Compiling regex-syntax v0.8.11
+   Compiling cfg-if v1.0.4
+   Compiling memchr v2.8.3
+   Compiling minimal-lexical v0.2.1
+   Compiling once_cell v1.21.4
+   Compiling serde v1.0.229
+   Compiling bindgen v0.70.1
+   Compiling either v1.18.0
+   Compiling autocfg v1.5.1
+   Compiling zmij v1.0.23
+   Compiling shlex v1.3.0
+   Compiling log v0.4.34
+   Compiling serde_json v1.0.151
+   Compiling bitflags v2.13.1
+   Compiling getrandom v0.4.3
+   Compiling rustc-hash v1.1.0
+   Compiling itoa v1.0.18
+   Compiling pin-project-lite v0.2.17
+   Compiling lazy_static v1.5.0
+   Compiling anyhow v1.0.104
+   Compiling libloading v0.8.9
+   Compiling thiserror v1.0.69
+   Compiling sharded-slab v0.1.7
+   Compiling thread_local v1.1.10
+   Compiling sha1_smol v1.0.1
+   Compiling nu-ansi-term v0.50.3
+   Compiling iana-time-zone v0.1.65
+   Compiling smallvec v1.15.2
+   Compiling itertools v0.13.0
+   Compiling tracing-core v0.1.36
+   Compiling num-traits v0.2.19
+   Compiling clang-sys v1.9.1
+   Compiling nom v7.1.3
+   Compiling tracing-log v0.2.0
+   Compiling syn v2.0.119
+   Compiling syn v3.0.4
+   Compiling regex-automata v0.4.18
+   Compiling cexpr v0.6.0
+   Compiling serde_derive v1.0.229
+   Compiling regex v1.13.1
+   Compiling uuid v1.25.0
+   Compiling matchers v0.2.0
+   Compiling tracing-attributes v0.1.31
+   Compiling thiserror-impl v1.0.69
+   Compiling tracing v0.1.44
+   Compiling tracing-serde v0.2.0
+   Compiling chrono v0.4.45
+   Compiling tracing-subscriber v0.3.23
+   Compiling media-agent v0.1.0 (/opt/vbmf/.staging-0.1.0-fc7abfa-3230528/services/media-agent)
+    Finished `release` profile [optimized] target(s) in 53.03s
+   Compiling media-agent v0.1.0 (/opt/vbmf/.staging-0.1.0-fc7abfa-3230528/services/media-agent)
+    Finished `release` profile [optimized] target(s) in 34.67s
+installed 0.1.0-fc7abfa
+  git_commit_sha=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac
+  archive_sha256=bbd0deb7dbf092d2c4845f724e48fa62c5d7d07838fc869267ef1d9c64b23d8f
+  media_agent_sha256=e2f88617566bcb461a675ecb6ad09a54b958f6c5d24785f8ad0a9ae937ee958b
+  var_lib=root:root 755
+  staged (NOT activated): current untouched; promote via switch-current.sh 0.1.0-fc7abfa
+INSTALL_DONE rc=0

@@ -1,0 +1,17 @@
+{"timestamp":"2026-12-12T01:12:09.199751Z","level":"INFO","fields":{"message":"adapter selection (P0-4 运维可见)","provider":"blackmagic","backend":"ffmpeg","mode":"production"},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203414Z","level":"INFO","fields":{"message":"device discovery complete","count":3},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203455Z","level":"INFO","fields":{"message":"lease acquired","device":"4fa33dcb-5f76-5f76-aea8-330df7ada03e"},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203463Z","level":"INFO","fields":{"message":"lease acquired","device":"6ede00d0-baf4-573f-a0dd-4a503bf7f766"},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203468Z","level":"INFO","fields":{"message":"lease acquired","device":"1afe2dcc-6d85-5b46-b7d6-e14102501c77"},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203472Z","level":"INFO","fields":{"message":"lease re-acquire correctly rejected","error":"device 4fa33dcb-5f76-5f76-aea8-330df7ada03e already leased"},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203483Z","level":"INFO","fields":{"message":"supervisor initialized","watched":3},"target":"media_agent::bootstrap"}
+{"timestamp":"2026-12-12T01:12:09.203494Z","level":"INFO","fields":{"message":"SDK libDeckLinkAPI.so reachable, entry symbols present"},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.203789Z","level":"INFO","fields":{"message":"RF-FF-01E production FFmpeg composition ready: authorized PortRegistry→ResourceRegistry→SessionManager→FFmpeg MediaBackend (零媒体启动; 会话命令经 internal Runtime Control /internal/v1/agent); 生产监督工厂已接线 (Device/Network recovery monitor)","authorized_devices":2,"authorized_ports":2},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.203827Z","level":"INFO","fields":{"message":"production runtime ready: manifest 已校验, 不自动启动任何媒体管线"},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.203972Z","level":"INFO","fields":{"message":"media-agent canonical runtime loaded; media lifecycle remains Session/MediaBackend owned"},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.204045Z","level":"INFO","fields":{"message":"internal runtime control listening (/internal/v1/agent; 默认回环·私有 bind 为显式运维动作·该面无认证不公网, RCE-D3-R)","bind":"127.0.0.1:50051"},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.204050Z","level":"INFO","fields":{"message":"health+api endpoints listening (internal-only; 经反向代理/认证暴露, 见用户 §二十二)","bind":"127.0.0.1:8080"},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.604145Z","level":"INFO","fields":{"message":"agent_state folded (ffmpeg production reducer)","from":"Ready","to":"Degraded"},"target":"media_agent::agent_health"}
+{"timestamp":"2026-12-12T01:12:09.655656Z","level":"INFO","fields":{"message":"graceful shutdown signal received; draining sessions","cause":"Terminated"},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.655700Z","level":"INFO","fields":{"message":"graceful shutdown: sessions drained","count":0},"target":"media_agent"}
+{"timestamp":"2026-12-12T01:12:09.655710Z","level":"INFO","fields":{"message":"graceful shutdown complete"},"target":"media_agent"}

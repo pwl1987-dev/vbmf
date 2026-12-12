@@ -1,0 +1,9 @@
+ts,rss_kb,rssanon_kb,vmdata_kb,fd,threads,socket_fds,health_status,health_latency_ms,state,devices,active_pipelines,dropped,clock_lost,runtime_status,runtime_latency_ms,sessions_total,sessions_active,inputs_active,ff_children,ff_tree_rss_kb,ff_frames_total,protected_alive
+1797039730,7968,984,24152,7,5,2,200,12.235,Ready,3,0,0,0,200,1.441,0,0,0,0,7968,0,True
+1797039760,8004,1020,24152,7,5,2,200,1.146,Ready,3,0,0,0,200,1.306,0,0,0,0,8004,0,True
+1797039791,8004,1020,24152,7,5,2,200,1.581,Ready,3,0,0,0,200,1.282,0,0,0,0,8004,0,True
+1797039821,8224,1172,39356,9,11,2,200,0.960,Capturing,3,2,0,0,200,1.420,1,1,2,2,882608,1228,True
+1797039851,8224,1172,39356,9,11,2,200,1.547,Capturing,3,2,0,0,200,1.267,1,1,2,2,887608,2729,True
+1797039881,8224,1172,39356,9,11,2,200,1.545,Capturing,3,2,0,0,200,1.135,1,1,2,2,875356,4229,True
+1797039911,8224,1172,39356,9,11,2,200,1.119,Capturing,3,2,0,0,200,0.827,1,1,2,2,832924,5729,True
+1797039941,8240,1188,39316,7,6,2,200,1.554,Ready,3,0,0,0,200,0.945,1,0,0,0,8240,0,True

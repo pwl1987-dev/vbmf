@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>VBMF DeckLink 预览（ops 临时页）</title>
+<style>body{margin:0;background:#111;color:#eee;font:14px/1.5 system-ui,sans-serif}
+header{padding:8px 12px}video{width:100%;max-height:80vh;background:#000;display:block}
+#log{padding:8px 12px;white-space:pre-wrap;font-family:ui-monospace,monospace}</style>
+</head>
+<body>
+<header>VBMF DeckLink 实时预览 — SDI-IN-1 → HLS（ops 临时页，非产品表面）</header>
+<video id="v" controls muted autoplay playsinline></video>
+<div id="log">loading…</div>
+<script src="./hls.min.js"></script>
+<script>
+const v = document.getElementById("v");
+const log = (m) => { document.getElementById("log").textContent = m; };
+const src = "./index.m3u8";
+if (window.Hls && Hls.isSupported()) {
+  const hls = new Hls({ lowLatencyMode: true, liveSyncDurationCount: 3 });
+  hls.loadSource(src);
+  hls.attachMedia(v);
+  hls.on(Hls.Events.MANIFEST_PARSED, () => { log("manifest parsed, starting"); v.play().catch((e) => log("play(): " + e.message)); });
+  hls.on(Hls.Events.ERROR, (_e, d) => log("HLS error: " + d.type + " / " + d.details + (d.fatal ? " (fatal)" : "")));
+} else if (v.canPlayType("application/vnd.apple.mpegurl")) {
+  v.src = src; v.play().catch((e) => log("play(): " + e.message)); log("native HLS");
+} else { log("no HLS support"); }
+</script>
+</body>
+</html>

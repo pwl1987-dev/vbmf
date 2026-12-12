@@ -1,0 +1,2 @@
+probe PASS: topology pin at /home/lytv/a2-8-02i-evidence/2026-12-12-pr-stab-01-ff-v1-probe-r3/probe-topology.json (pass it via EXPECTED_TOPOLOGY for smoke/2h/8h/24h)
+probe_rc=0

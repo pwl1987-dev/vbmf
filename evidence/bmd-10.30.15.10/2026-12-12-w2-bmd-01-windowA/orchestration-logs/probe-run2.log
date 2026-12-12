@@ -1,0 +1,3 @@
+── probe（修复后重跑）──
+probe_rc=2
+evidence destination exists; refusing to overwrite: /home/lytv/a2-8-02i-evidence/2026-12-12-pr-stab-01-ff-v1-probe

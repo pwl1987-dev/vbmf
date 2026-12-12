@@ -1,0 +1,77 @@
+── smoke r2 ──
+PASS         ff2_threads_bounded_oscillation min=11 max=11 spread=0
+PASS         ff2_fd_bounded first3=9.0 last3=9.0
+FAIL         ff2_rss_bounded first_third=8.1MB last_third=8.2MB delta=0.1MB monotonic=True invalid_samples=0
+PASS         ff2_drops_clock_zero 
+PASS         ff2_events_no_critical samples=0
+PASS         ff3_evidence_complete rows=6 expected=6
+PASS         ff3_wallclock_duration sample_span=160s min_span=120s
+PASS         ff3_start_all_executed ok=6/6 expected=6
+PASS         ff3_stop_all_executed ok=6/6 expected=6
+PASS         ff3_cycles_released_clean clean=6/6
+PASS         ff3_frames_advance_per_cycle last_cycle=0->1378
+PASS         ff3_children_bounded expected=2 seen=[2]
+PASS         ff3_replay_exact replayed=1/1 expected=1
+NOT_APPLICABLE ff3_rss_terminal_plateau NOT_APPLICABLE span=160s < 1800s slope-validity floor (short-window warm-up is not plateau evidence)
+PASS         ff3_fd_highwater initial10pct_median=9.0 max=9
+PASS         ff3_dual_face_latency rows=95 non200=0 p99=1.333ms max=1.366ms
+PASS         ff3_identity_pinned source=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac binary=e2f88617566b…
+PASS         ff3_sidecar_present samples=9
+PASS         ff3_sidecar_dual_face_http_200 warmup_samples=0 active_samples=9
+PASS         ff3_sidecar_state_valid warmup_samples=0 active_samples=9 states=['Capturing', 'Ready']
+PASS         ff3_sidecar_invariants warmup_samples=0 active_samples=9 expected_devices=3
+PASS         ff3_socket_bounded warmup_samples=0 active_samples=9 base=2.0 tail=2.0 max=2
+PASS         ff3_sidecar_timestamps_monotonic samples=9 unique=9
+PASS         ff3_sidecar_coverage active_window=241s target>=60s warmup_samples=0 active_samples=9
+PASS         ff3_teardown_residue process_absent=True listeners={'8080': False, '50051': False} ffmpeg_final=0
+PASS         ff3_protected_device_unchanged 
+PASS         ff3_driver_postrun_crosscheck driver_residue_process_absent=True driver_protected_unchanged=True
+NOT_APPLICABLE ff4_tree_rss_terminal_plateau NOT_APPLICABLE span=241s < 1800s slope-validity floor (short-window warm-up is not plateau evidence)
+PASS         ff4_child_series_present child_samples=12 window=[1797039456,1797039697]
+PASS         ff4_child_rss_bounded long_lived_identities=0 short_lived_identities=12 bounded
+PASS         ff4_no_zombie_accumulation max_consecutive_zombie_samples=0 limit=1
+HARNESS_SMOKE_ONLY 120s/6-cycle toolchain chain check; NOT a qualification rung
+SMOKE_TOLERATED ff2_rss_bounded (known short-run diagnostic only)
+NOT_APPLICABLE ff3_rss_terminal_plateau,ff4_tree_rss_terminal_plateau (below 1800s slope-validity floor)
+FF_VERDICT SMOKE_PASS_NOT_QUALIFICATION (fail=1 missing=0 na=2)
+harness-smoke accepted: NOT a qualification rung
+rung complete: evidence at /home/lytv/a2-8-02i-evidence/2026-12-12-pr-stab-01-ff-v1-smoke-093735
+smoke_rc=0
+── cont-smoke r2 ──
+PASS         ff2_threads_bounded_oscillation min=11 max=11 spread=0
+PASS         ff2_fd_bounded first3=9.0 last3=9.0
+PASS         ff2_rss_bounded first_third=8.0MB last_third=8.0MB delta=0.0MB monotonic=False invalid_samples=0
+PASS         ff2_drops_clock_zero 
+PASS         ff2_events_no_critical samples=0
+NOT_APPLICABLE ff3_rss_terminal_plateau NOT_APPLICABLE span=85s < 1800s slope-validity floor (short-window warm-up is not plateau evidence)
+PASS         ff3_fd_highwater initial10pct_median=9.0 max=9
+PASS         ff3_dual_face_latency rows=72 non200=0 p99=1.388ms max=1.512ms
+PASS         ff3_identity_pinned source=fc7abfa8cd9ff03a47746f0bda6f0959af7a7aac binary=e2f88617566b…
+PASS         ff3_sidecar_present samples=8
+PASS         ff3_sidecar_dual_face_http_200 warmup_samples=0 active_samples=8
+PASS         ff3_sidecar_state_valid warmup_samples=0 active_samples=8 states=['Capturing', 'Ready']
+PASS         ff3_sidecar_invariants warmup_samples=0 active_samples=8 expected_devices=3
+PASS         ff3_socket_bounded warmup_samples=0 active_samples=8 base=2.0 tail=2.0 max=2
+PASS         ff3_sidecar_timestamps_monotonic samples=8 unique=8
+PASS         ff3_sidecar_coverage active_window=211s target>=60s warmup_samples=0 active_samples=8
+PASS         ff3_teardown_residue process_absent=True listeners={'8080': False, '50051': False} ffmpeg_final=0
+PASS         ff3_protected_device_unchanged 
+PASS         ff3_driver_postrun_crosscheck driver_residue_process_absent=True driver_protected_unchanged=True
+NOT_APPLICABLE ff4_tree_rss_terminal_plateau NOT_APPLICABLE span=211s < 1800s slope-validity floor (short-window warm-up is not plateau evidence)
+PASS         ff4_child_series_present child_samples=8 window=[1797039730,1797039941]
+PASS         ff4_child_rss_bounded long_lived_identities=0 short_lived_identities=2 bounded
+PASS         ff4_no_zombie_accumulation max_consecutive_zombie_samples=0 limit=1
+FAIL         ff4_children_count_constant expected=2 bringup_trimmed_samples=3 seen_tail=[0, 2]
+FAIL         ff4_child_identity_continuity identities=2 window=[1797039730,1797039941] 3259249@147078101 [1797039821..1797039911]; 3259251@147078101 [1797039821..1797039911]
+PASS         ff4_protected_alive_continuous alive_true=8/8
+PASS         ff3_wallclock_duration sample_span=85s min_span=60s
+PASS         ff5_single_session_identity distinct_session_uuids=1
+PASS         ff5_phase_continuous_running non_running_rows=0 rows=4
+PASS         ff5_frames_advance_per_interval last_interval=4203->5630
+PASS         ff5_interval_continuity max_gap=29s limit=84s (3× DWELL=28s)
+PASS         ff5_no_unplanned_restart events=0 kinds=[]
+HARNESS_SMOKE_ONLY 120s/6-cycle toolchain chain check; NOT a qualification rung
+NOT_APPLICABLE ff3_rss_terminal_plateau,ff4_tree_rss_terminal_plateau (below 1800s slope-validity floor)
+FF_VERDICT SMOKE_FAIL (fail=2 missing=0 na=2)
+rung failed: driver_rc=0 collector_rc=0 analyzer_rc=2
+cont_smoke_rc=2

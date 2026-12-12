@@ -13,7 +13,7 @@
 
 ## 1. Current Phase
 
-**W2 软件面已收口；W2-BMD-01 预检+FF lane 工具 v1.1 终审准入完成；开窗前时序缺陷已关闭；2026-12-12 owner 确认 BMD=开发/验证测试机（无播出业务/下游路由，"窗口时间/播出安全确认"概念不存在）⇒ 唯一前置 = owner 开跑指令。**
+**W2 软件面已收口；W2-BMD-01 窗口 A 已执行完毕（2026-12-12，全流程 PASS，生产已恢复基线）；长稳（窗口 B）等 owner 指令。BMD=开发/验证测试机（owner 确认，播出安全仪式不适用）。**
 
 - 产品定位不变：Broadcast Runtime / Fabric；standalone first；与 `media-digital-*` compatible, not dependent；
   Runtime owns truth；Web Console / Control Plane 只观察与命令。
@@ -80,6 +80,8 @@
 | 2026-12-10 | `W2-AUDIT-02` 独立复审修复 | spawn 失败只重建 BrokenPipe spawner（不再误杀全部 FFmpeg 子进程）；GStreamer bus thread join 有界 2s（失败保留实例）；gates 补全局 reducer（E2 不假失败）；nil 身份故障保留 supervisor fallback；事件订阅队列有界 4096 + drop 计数；canceled start 补 Releasing→Released 粗态；required docs 门禁增 FI-id 覆盖；FI 范围/清单补齐。`0736961` `95b89e1` `7a04d4e` `fc7abfa` |
 | 2026-12-11 | `W2-BMD-01` 预检 | 候选源码归档原文件缺失 → 从 exact commit 重建 `bbd0deb7…`（1,925 文件逐文件与 BMD 树一致，embedded `fc7abfa…`）；release binary 独立重建仍为 `e2f88617…`（可复现）；gates `8e2736d0…`；回滚 `0.1.0-885b766`/`564a6d95…` 完整。生产只读盘点：agent PID 1089012、`/health Ready devices=3 active_pipelines=0`、无设备 fd/媒体子进程；控制面 `8b68f7b4` + 2 ops 修改，DB 17.11、命令全 terminal、无活跃会话。无硬件隔离冒烟：network-only 启停、RTMP source/recovery/teardown、隔离 Fastify+Web+DB+候选 agent 的 start→RTMP→HLS→Capturing→stop→released 全 PASS。候选 Fastify/Web 镜像已构建未部署。发现 v3 GStreamer-vs-FFmpeg lane 冲突（见 §8/§9）。`PREFLIGHT.md`/`WINDOW-PLAN.md` |
 | 2026-12-11 | `W2-BMD-01` FF lane 验收工具（PR-STAB-01-FF v1，D1=A 实现） | 新增 `r64-probe/{run-long-ffmpeg-v1.sh,r64-stability-ffmpeg-v1.sh,collect-long-ffmpeg-v1.py,analyze-long-ffmpeg-v1.py,test_analyze_long_ffmpeg_v1.py,FFMPEG-LANE-V1.md}`；v3 冻结链字节不动。阈值逐字拷贝 v3；lane 映射=每 cycle 完整会话生命周期（生产组合无 switch plane，wire 实测 `program_switch:null`）+ 双面活性门（health HTTP + runtime JSON-RPC p99≤50ms）+ REQUIRED 拓扑 pin。真机线协议验证（隔离端口 18080/18051、零媒体启动）：生产组合可引导/可查询/干净退出，capabilities 恒 unknown ⇒ 授权输入=`ports[].direction=="input"`（恰 2 个 SDI UUID，发现逻辑已修并离线重放 PASS）。fail-closed 矩阵 7/7 拒绝路径实测，生产 PID/健康全程不变。analyzer 单测 22/22（macOS+BMD 双端）。CI v3-harness-tooling 扩展覆盖 FF 文件。**未执行任何资格档；窗口未授权。**见 `evidence/bmd-10.30.15.10/2026-12-11-ffmpeg-lane-tool/` |
+| 2026-12-12 | `W2-BMD-01` 开窗前时序修订（owner 复核指令）+ 测试机定性 | owner 确认 **BMD=开发/验证测试机**（播出安全仪式删除）；`install.sh --no-activate` staged/promote 分离 + wrapper/driver 端口门 fail-closed（ss 缺失/失败=拒绝）；installer 负例矩阵 53/53（AIOS-DEV-01 GNU/Linux）+ 端口门矩阵 11/11 入 CI；WINDOW-PLAN §5 端口状态机/§10 预算 66–67h/§11 十五项核对表。`18bd2da`+`63ae3eb` |
+| 2026-12-12 | **`W2-BMD-01` 窗口 A 执行（短程实机+回滚）** | **全流程 PASS，生产已恢复基线**（current→885b766、env/HLS sha 级还原、runner 复位）。备份四门绿；staged 安装（重建 binary 第三次复现 `e2f88617…`）→六环→显式 promote；**probe r3 PASS**（拓扑钉扎 devices=3/2 子进程/frames=527/protected 全程一致）+ smoke/cont-smoke 均 `SMOKE_PASS_NOT_QUALIFICATION`；systemd 候选矩阵：生命周期 executed→Capturing(6s)→released(1 poll)、HLS 隔离产出、SIGKILL 零孤儿自愈、双向回滚两向端口门+provenance 全过。**首验暴露并修复 5 处工具缺陷（a80c0e0/740956d/f876ed5/bfcc560，资格档执行前）**：RESP_LAST 子 shell、占位租约 65s 等待、protected cmdline 归一化、斜率门 1800s 有效窗、浸泡窗=sessions_active==1；反例 40→45。实测事实：Alpha-1 单输出承诺（单路 25fps=设计形态）、input A 有信号/**input B 无信号**（测试台）、无信号输入释放后 Degraded→**ManualRequired**(~30s，诚实告警，重启清除，**F8 裁决请求**)、D5 Web 旅程 NOT_RUN。证据 `evidence/bmd-10.30.15.10/2026-12-12-w2-bmd-01-windowA/`；备份 `/var/backups/vbmf-w2-bmd-01-20261212T085937`（保留 7 天） |
 
 
 ### 历史基线（不得继承为当前验收）
@@ -123,9 +125,13 @@
   §6.4 停止→确认→切换→启动、§7.2 cont 执行序、§10 双窗口时长）。
 
 未执行 / 阻塞：
-- 真实 DeckLink/SDI、protected output 重建、候选部署、短程实机、回滚演练、
-  churn 2h/8h/24h、cont-24h 全部未执行 ⇒ 待 owner 开跑指令（测试机）；
-  SDI 信号源物理可用性待确认（无源 ⇒ 资格档无从执行）。
+- **窗口 A（短程实机+回滚）已于 2026-12-12 执行完毕（PASS，见 §2 末行）**；
+- churn 2h/8h/24h、cont-24h 资格档未执行 ⇒ **窗口 B 等 owner 指令**（真实 ≈66–67h；
+  driver 每 rung 自含 65s 占位租约等待，已计入预算）；
+- D5 Web Console 临时身份未落地（better-auth 无开放注册面）⇒ Web 旅程 NOT_RUN，
+  窗口 B 前落地或维持；
+- **F8 裁决请求（新增，实测依据）**：无信号输入在会话释放后 Degraded→ManualRequired
+  （~30s，诚实告警、重启清除）是否为期望语义，待 owner 拍板。
 - FF lane churn 阶梯资格档在 BMD 上从未端到端执行过（此前 MODE bug；已修，但
   smoke 链路真机验证也留窗口 A 首项执行）。
 
@@ -157,20 +163,15 @@
 
 ## 4. Next Task
 
-1. **owner 开跑指令**（BMD=开发测试机，2026-12-12 owner 确认；无播出确认概念；
-   D1–D5 已于 2026-12-11 全部确认）。开跑前唯一待确认的物理事实 = 真实 SDI 输入
-   信号源是否可用（无源则信号项 NOT_RUN，窗口 B 资格档无从执行）。未获开跑指令前
-   不执行任何停服务/硬件操作。
-2. **窗口 A**（≈4–6h）按 `WINDOW-PLAN.md` §1–§6 + §11 核对表：备份（校验失败即不开窗）→
-   runner 让位 → 停生产 → protected output 重建（新 PID + 现场看到 device-2 画面）→
-   候选非激活安装 `--no-activate` → 激活前字节/provenance 校验（失败即 §9 退出，无需回滚）→
-   显式 promote → §5.0 probe/smoke/cont-smoke 真机首验（端口 FREE，systemd 首启之前）→
-   systemd 启动 + readiness（实际 Runtime 状态）→ 短程实机矩阵（无信号项 NOT_RUN）→
-   故障恢复 → 回滚演练（双向）→ 恢复原生产状态 → 提交证据。
-3. **窗口 A 通过后 owner 定窗口 B**（真实 wall-clock ≈66–67h；churn rung 实测 ≈41h +
-   cont-24h 24h，34h 仅 target 之和）：WINDOW-PLAN §7.2 准入序（备份复核→停生产→释放门→
-   promote→端口 FREE 才 rung）——probe→smoke→cont-smoke→2h→8h→24h→cont-24h
+1. **owner 指令启动窗口 B（正式长稳认证）**：真实 wall-clock ≈66–67h（churn rung
+   实测 ≈41h + cont-24h 24h；34h 仅 target 之和）。按 WINDOW-PLAN §7.2 准入序：
+   备份复核 → §2 停止顺序（runner 离线+释放门）→ protected 探针重建 → promote 候选 →
+   端口 FREE 才 rung —— probe→smoke→cont-smoke→2h→8h→24h→cont-24h
    （churn 与持续运行结论分开表述）；结束后回滚或正式发布裁决。
+2. 窗口 B 前置（非阻塞）：D5 临时身份落地（或 Web 旅程维持 NOT_RUN）；
+   F8 裁决（ManualRequired 升级语义）建议随窗口 B 指令一并给出。
+3. 残余架构裁决不变：受控 force-release、GStreamer HLS start-number/ENDLIST、
+   control-plane/doc-consistency required 升格、PR #116 parked。
 4. 残余架构裁决不变：受控 force-release、GStreamer HLS start-number/ENDLIST、control-plane/
    doc-consistency required 升格、PR #116 parked。未获窗口前不启动。
 
@@ -220,9 +221,9 @@
 | 代码实现 | `fc7abfa` 含 Wave 0 + W1 + W2 | 见 §2 提交链 |
 | 软件验证 | PASS（候选变更范围 + 可复现构建） | BMD：mock 591 / ffmpeg 416（2 ignored）/ gstreamer 419；clippy/fmt/ARCH/gates；真实 FFmpeg lifecycle；双 GStreamer SelfTest；docs 全量。release binary 从 exact 源码独立重建 = `e2f88617…` 字节相同。 |
 | GitHub CI | PASS @ `92adad9`（candidate code `fc7abfa`） | media-agent 7 + `v3-harness-tooling` + `control-plane` + `doc-consistency` = 10/10；预检 docs commit 推送后另行核对 |
-| BMD Runtime（当前候选） | **NO-HARDWARE SMOKE PASS / NOT DEPLOYED** | 候选 release network-only 启停、gates RTMP source/recovery/teardown、隔离 Fastify+Web+DB+agent 的 start→RTMP→HLS→Capturing→stop→released 全 PASS；生产仍 `0.1.0-885b766` |
-| DeckLink 硬件（当前候选） | **NOT_RUN** | 未打开设备、未接真实 SDI、未重建 protected output；旧 hardware evidence 不继承 |
-| 长期稳定性（当前候选） | **NOT_VERIFIED** | v3 2h/8h/24h 未跑；且 v3 只绑定 `bmd,gstreamer` diagnostic，不能绑定生产 `e2f88617` FFmpeg release（F1） |
+| BMD Runtime（当前候选） | **SHORT REAL-MACHINE PASS（窗口 A）/ 生产已恢复基线** | systemd 候选部署+readiness+会话生命周期+HLS 隔离+SIGKILL 自愈+双向回滚全 PASS（2026-12-12 窗口 A）；生产仍 `0.1.0-885b766` Ready |
+| DeckLink 硬件（当前候选） | **窗口 A 短程 PASS**（input A 真实帧 ~25fps；input B 无信号登记） | probe r3 frames=527、状态轨迹 Starting→Capturing、SIGKILL 零孤儿；长稳未跑 |
+| 长期稳定性（当前候选） | **NOT_VERIFIED** | churn 2h/8h/24h + cont-24h 资格档未跑（窗口 B 等 owner）；工具链已真机首验（probe/smoke/cont-smoke PASS） |
 | PR-STAB-01 历史 | 2h/8h/24h 全 PASS（历史事实） | 只绑定 `8b68f7b4` / `c569aca7`（`bmd,gstreamer` debug）/ DV `16.5a1` / kernel `7.0.0-44`；不得表述为当前候选稳定 |
 
 
@@ -334,8 +335,9 @@ CI 事实记录：
 | 12 | `W2-CI-01` 文档门禁 | DONE | `e960db5`；全量 docs PASS + CI lane |
 | 13 | `W2-BMD-01` 预检（制品/环境/隔离冒烟/窗口清单） | DONE | `2026-12-11-w2-bmd-01-preflight/`；生产未动 |
 | 14 | `W2-BMD-01` FF lane 验收工具 v1.1（终审准入补强：连续媒体档 + 子进程资源判据 + MODE bug 修复） | DONE | 40 例反例 ALL PASS；阈值冻结于 FFMPEG-LANE-V1 §7；Runtime 零改动；CI 以本 HEAD 为准 |
-| 15 | `W2-BMD-01` 实机窗口（部署/短程/回滚/长稳） | BLOCKED | BMD=测试机（2026-12-12 owner 确认）；等 owner 开跑指令；SDI 信号源可用性待确认 |
+| 15 | `W2-BMD-01` 实机窗口 A（部署/短程/回滚/恢复） | **DONE（2026-12-12）** | 全流程 PASS；证据 `2026-12-12-w2-bmd-01-windowA/`；首验 5 处工具缺陷修复（a80c0e0/740956d/f876ed5/bfcc560）；生产恢复基线 |
 | 17 | `W2-BMD-01` 开窗前执行时序修订（staged 安装/promote + 端口 fail-closed + WINDOW-PLAN §5 状态机/§11 核对表/§10 预算 66–67h） | DONE | installer 矩阵 53/53（GNU/Linux）+ 端口门 11/11；v3 链与 FF 判据字节不动；Runtime 零改动；CI 以本 HEAD 为准 |
+| 18 | `W2-BMD-01` 实机窗口 B（正式长稳认证 §7.2） | BLOCKED | 等 owner 指令（真实 ≈66–67h）；前置：D5 临时身份落地或 Web 维持 NOT_RUN；F8 裁决建议随令给出 |
 | 16 | 长稳 lane 裁决（GStreamer v3 vs FFmpeg lane） | RESOLVED | D1=A（2026-12-11 owner 确认）；执行 WINDOW-PLAN §7.2 |
 | — | Backlog：force-release / GStreamer HLS / ENDLIST / control-plane required / 全量 docs required | BACKLOG | 产品/架构/owner 裁决 |
 
@@ -345,9 +347,10 @@ CI 事实记录：
 1. `git fetch`；核对 `git rev-parse HEAD`、`origin/main`、GitHub live main 三者一致；若 live main 有新 commit，
    只 reconcile 新 commit，不重读整份历史。
 2. 读本文件 §3–§4（`scripts/agent/state-scope.sh 3-4`）。不要读 `current-work.yaml`（已退役）。
-3. 先读 `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/PREFLIGHT.md` 与
-   `WINDOW-PLAN.md`。D1–D5 已确认（2026-12-11）；**未获 owner 窗口 A 时间与现场播出
-   安全确认前，不启动媒体、不占 DeckLink、不重启生产、不运行任何 rung**。
+3. 先读 `evidence/bmd-10.30.15.10/2026-12-11-w2-bmd-01-preflight/PREFLIGHT.md`、
+   `WINDOW-PLAN.md` 与 **`2026-12-12-w2-bmd-01-windowA/WINDOW-EXECUTION.md`**。
+   BMD=开发/验证测试机（owner 确认）；窗口 A 已 PASS；**窗口 B（§7.2 长稳资格档）
+   未获 owner 指令前不运行任何 rung**；rung 期间 runner 保持停用、rung 结束按 §8 恢复生产。
 4. **D1 未裁决前不要运行 `r64-probe/run-long-v3.sh`**：它只构建/运行 `bmd,gstreamer` debug
    diagnostic，不能绑定生产 `e2f88617` FFmpeg release；不得用其结果替代生产 binary 稳定性。
 5. 候选制品：source `fc7abfa`、release `e2f88617…`、gates `8e2736d0…`、归档 `bbd0deb7…`、
